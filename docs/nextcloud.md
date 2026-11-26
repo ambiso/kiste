@@ -27,7 +27,7 @@ kiste enroll 'Legacy Packs' --into assets/legacy
 kiste sync
 ```
 
-Enrollment requires permission to read the source and publish to the store. It stops if a source changes during enrollment or a destination already has different content recorded in `kiste.lock`. An interrupted enrollment can be rerun to reuse published objects.
+Enrollment requires permission to read the source and publish to the store. It stops if a source changes during enrollment or a destination already has different content recorded in `kiste.lock`. The lockfile is updated after all files have been published and the source listing has been checked again. Rerun the same command after an interruption. Kiste rereads the originals and reuses verified objects it already published. If you killed the process while it held a store lock, you may have to wait for the lease to expire.
 
 ## Remote garbage collection
 

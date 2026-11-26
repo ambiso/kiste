@@ -5,6 +5,7 @@ use super::{
 use crate::{
     auth::{self, BasicCredentials, Credentials, HTTP_TIMEOUT},
     config::{url_path, valid_file_id},
+    downloads::Download,
     fsutil,
     model::{CHUNK_LIMIT, DESCRIPTOR_LIMIT, FILE_LIMIT, Hash, LOCK_LIMIT, portable},
 };
@@ -17,9 +18,10 @@ use reqwest::{
 };
 use roxmltree::{Document, Node};
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     io::Read,
+    sync::Mutex,
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -49,7 +51,7 @@ pub struct Dav {
     credentials: Option<BasicCredentials>,
     base: Url,
     file_id: Option<String>,
-    collections: RefCell<BTreeSet<String>>,
+    collections: Mutex<BTreeSet<String>>,
 }
 
 struct DavLease<'a> {
@@ -113,7 +115,7 @@ impl Dav {
             credentials,
             base,
             file_id: None,
-            collections: RefCell::new(BTreeSet::new()),
+            collections: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -238,8 +240,23 @@ impl Dav {
     }
 
     fn response_bytes(response: Response, limit: usize) -> Result<Vec<u8>> {
+        Self::read_response(response, limit, None)
+    }
+
+    fn read_response(
+        response: Response,
+        limit: usize,
+        download: Option<&Download<'_>>,
+    ) -> Result<Vec<u8>> {
         let expected = response.content_length();
-        let bytes = fsutil::read_limited(response, limit).map_err(|err| {
+        let bytes = match download {
+            Some(download) => {
+                download.start_body(expected);
+                fsutil::read_limited(download.reader(response), limit)
+            }
+            None => fsutil::read_limited(response, limit),
+        }
+        .map_err(|err| {
             if err.downcast_ref::<std::io::Error>().is_some() {
                 Interrupted("WebDAV response body was interrupted".into()).into()
             } else {
@@ -280,6 +297,15 @@ impl Dav {
     }
 
     fn get_url(&self, url: &Url, limit: usize) -> Result<Option<Vec<u8>>> {
+        self.read_url(url, limit, None)
+    }
+
+    fn read_url(
+        &self,
+        url: &Url,
+        limit: usize,
+        download: Option<&Download<'_>>,
+    ) -> Result<Option<Vec<u8>>> {
         Self::retry_read(|| {
             let response = Self::send(
                 self.request("GET", url)
@@ -287,7 +313,7 @@ impl Dav {
                 "read object",
             )?;
             match response.status() {
-                StatusCode::OK => Ok(Some(Self::response_bytes(response, limit)?)),
+                StatusCode::OK => Ok(Some(Self::read_response(response, limit, download)?)),
                 StatusCode::NOT_FOUND => Ok(None),
                 status => Err(Self::failure("read object", status)),
             }
@@ -297,7 +323,12 @@ impl Dav {
     fn mkcol(&self, parts: &[String]) -> Result<()> {
         for n in 1..=parts.len() {
             let url = url_path(&self.base, &parts[..n]);
-            if self.collections.borrow().contains(url.as_str()) {
+            if self
+                .collections
+                .lock()
+                .expect("collection cache lock poisoned")
+                .contains(url.as_str())
+            {
                 continue;
             }
             let response = Self::send(self.request("MKCOL", &url), "create object collection")?;
@@ -312,7 +343,10 @@ impl Dav {
                 }
                 status => return Err(Self::failure("create object collection", status)),
             }
-            self.collections.borrow_mut().insert(url.to_string());
+            self.collections
+                .lock()
+                .expect("collection cache lock poisoned")
+                .insert(url.to_string());
         }
         Ok(())
     }
@@ -740,6 +774,18 @@ impl Store for Dav {
                 Kind::File => DESCRIPTOR_LIMIT,
                 Kind::Chunk => CHUNK_LIMIT + 1,
             },
+        )
+    }
+
+    fn download_chunk(&self, hash: Hash, download: &Download<'_>) -> Result<Option<Vec<u8>>> {
+        let key = Object {
+            kind: Kind::Chunk,
+            hash,
+        };
+        self.read_url(
+            &url_path(&self.base, key.segments()),
+            CHUNK_LIMIT + 1,
+            Some(download),
         )
     }
 

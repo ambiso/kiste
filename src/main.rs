@@ -3,6 +3,7 @@
 mod auth;
 mod config;
 mod content;
+mod downloads;
 mod du;
 mod fsutil;
 mod gc;
@@ -115,6 +116,8 @@ enum Action {
             help = "Project-relative destination. Defaults to the only managed root."
         )]
         into: Option<String>,
+        #[command(flatten)]
+        downloads: DownloadOptions,
     },
     /// Remove selected references from kiste.lock and retain working files.
     Rm {
@@ -125,6 +128,8 @@ enum Action {
     Sync {
         #[arg(long, help = "Restore locked files that were deleted locally")]
         restore_missing: bool,
+        #[command(flatten)]
+        downloads: DownloadOptions,
     },
     /// Give selected assets independent writable copies.
     Unprotect {
@@ -147,6 +152,12 @@ enum Action {
     },
     /// Preview or execute local cache pruning or remote mark-and-sweep.
     Gc(Gc),
+}
+
+#[derive(Args)]
+struct DownloadOptions {
+    #[arg(short = 'j', long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=16), help = "Maximum number of concurrent downloads")]
+    jobs: u8,
 }
 
 #[derive(Args)]
@@ -471,11 +482,22 @@ fn run(cli: Cli) -> Result<()> {
         Action::Add { paths, allow_stale } => {
             workspace.add(paths, &cwd, *allow_stale, remote()?, cli.quiet)
         }
-        Action::Enroll { source, into } => {
-            workspace.enroll(source.as_deref(), into.as_deref(), &remote, cli.quiet)
-        }
+        Action::Enroll {
+            source,
+            into,
+            downloads,
+        } => workspace.enroll(
+            source.as_deref(),
+            into.as_deref(),
+            &remote,
+            downloads.jobs,
+            cli.quiet,
+        ),
         Action::Rm { paths } => workspace.remove(paths, &cwd),
-        Action::Sync { restore_missing } => workspace.sync(&remote, *restore_missing, cli.quiet),
+        Action::Sync {
+            restore_missing,
+            downloads,
+        } => workspace.sync(&remote, *restore_missing, downloads.jobs, cli.quiet),
         Action::Unprotect { paths } => workspace.unprotect(paths, &cwd, cli.quiet),
         Action::Status { json } => workspace.status(*json, cli.quiet),
         Action::Du => du::print(
@@ -513,7 +535,18 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    if let Err(err) = run(Cli::parse()) {
+    let cli = Cli::parse();
+    let filter = if cli.quiet {
+        tracing_subscriber::EnvFilter::new("off")
+    } else {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"))
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(downloads::TraceWriter::default)
+        .init();
+    if let Err(err) = run(cli) {
         eprintln!("kiste: {err:#}");
         ExitCode::FAILURE
     } else {

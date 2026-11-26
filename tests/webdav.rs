@@ -42,6 +42,7 @@ struct ServerState {
     drop_delete_response: bool,
     corrupt_listing: bool,
     reject_chunk_get: bool,
+    truncate_get: Option<String>,
     rewrite_after_get: Option<(String, Vec<u8>)>,
     expired_request: Option<(PathBuf, Vec<u8>)>,
     intervening_add: bool,
@@ -375,6 +376,7 @@ impl Server {
             drop_delete_response: false,
             corrupt_listing: false,
             reject_chunk_get: false,
+            truncate_get: None,
             rewrite_after_get: None,
             expired_request: None,
             intervening_add: false,
@@ -401,9 +403,16 @@ impl Server {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
-                if let Some((status, headers, body)) =
-                    server_state.lock().unwrap().respond(request(&mut stream))
-                {
+                let request = request(&mut stream);
+                let mut state = server_state.lock().unwrap();
+                let truncate =
+                    request.method == "GET" && state.truncate_get.as_ref() == Some(&request.path);
+                if truncate {
+                    state.truncate_get = None;
+                }
+                let response = state.respond(request);
+                drop(state);
+                if let Some((status, headers, body)) = response {
                     let mut response = format!(
                         "HTTP/1.1 {status} Mock\r\nContent-Length: {}\r\nConnection: close\r\n",
                         body.len()
@@ -413,7 +422,12 @@ impl Server {
                     }
                     response.push_str("\r\n");
                     let _ = stream.write_all(response.as_bytes());
-                    let _ = stream.write_all(&body);
+                    let body = if truncate {
+                        &body[..body.len() / 2]
+                    } else {
+                        &body
+                    };
+                    let _ = stream.write_all(body);
                 }
             }
         });
@@ -931,4 +945,59 @@ fn enrollment_refuses_changes_to_the_source_or_conflicts_with_the_lockfile() {
     );
     assert_eq!(fs::read(&lockfile).unwrap(), enrolled_lock);
     assert!(!fixture.root.join("assets/map.zip").exists());
+}
+
+#[test]
+fn enrollment_can_be_rerun_after_a_disconnected_download() {
+    let fixture = Fixture::new(Locking::Real);
+    let lockfile = fixture.root.join("kiste.lock");
+    let original_lock = fs::read(&lockfile).unwrap();
+    let sources = [
+        (format!("{ROOT}/a.zip"), b"first archive"),
+        (format!("{ROOT}/b.zip"), b"other archive"),
+    ];
+    {
+        let mut server = fixture.server.state.lock().unwrap();
+        for (path, bytes) in &sources {
+            server.insert(path, Some(bytes.to_vec()));
+        }
+        server.truncate_get = Some(sources[1].0.clone());
+    }
+
+    let output = fixture.kiste(&["enroll", "--jobs", "1"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("read enrollment source \"b.zip\""));
+    assert_eq!(fs::read(&lockfile).unwrap(), original_lock);
+    let published: BTreeMap<_, _> = fixture
+        .server
+        .state
+        .lock()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter(|(path, node)| path.contains("/objects/kiste-v1/files/") && node.data.is_some())
+        .map(|(path, node)| (path.clone(), node.etag))
+        .collect();
+    assert_eq!(published.len(), 1);
+
+    fixture.ok(&["enroll"]);
+    {
+        let server = fixture.server.state.lock().unwrap();
+        for (path, etag) in published {
+            assert_eq!(server.nodes[&path].etag, etag);
+        }
+        for (path, bytes) in &sources {
+            assert_eq!(server.nodes[path].data.as_deref(), Some(bytes.as_slice()));
+        }
+        assert!(server.nodes.values().all(|node| node.token.is_none()));
+    }
+    fixture.ok(&["gc", "--local", "--execute"]);
+    fixture.ok(&["sync"]);
+    for (path, bytes) in sources {
+        let name = path.rsplit('/').next().unwrap();
+        assert_eq!(
+            fs::read(fixture.root.join("assets").join(name)).unwrap(),
+            bytes
+        );
+    }
 }

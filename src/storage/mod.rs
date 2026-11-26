@@ -1,7 +1,7 @@
 pub mod dav;
 pub mod local;
 
-use crate::model::Hash;
+use crate::{downloads::Download, model::Hash};
 use anyhow::{Result, bail};
 use serde::Serialize;
 use std::{collections::BTreeMap, fmt, io::Read, time::SystemTime};
@@ -73,8 +73,20 @@ pub trait Lease {
     }
 }
 
-pub trait Store {
+pub trait Store: Sync {
     fn get(&self, object: Object) -> Result<Option<Vec<u8>>>;
+
+    fn download_chunk(&self, hash: Hash, transfer: &Download<'_>) -> Result<Option<Vec<u8>>> {
+        let data = self.get(Object {
+            kind: Kind::Chunk,
+            hash,
+        })?;
+        if let Some(bytes) = &data {
+            transfer.start_body(Some(bytes.len() as u64));
+            transfer.advance(bytes.len() as u64);
+        }
+        Ok(data)
+    }
 
     fn chunk_sizes(&self, hashes: &[Hash]) -> Result<BTreeMap<Hash, u64>>;
 

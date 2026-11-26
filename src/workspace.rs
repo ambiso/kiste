@@ -1,6 +1,7 @@
 use crate::{
     config::{CONFIG_LIMIT, Config, Storage},
     content::{Content, snapshot, snapshot_stream, upload, verify_remote},
+    downloads::{self, Transfers},
     model::{
         CONFIG, Files, Hash, LOCK_LIMIT, LOCKFILE, beneath, component, fold, lock_bytes,
         parse_lock, portable, reserved_project_path,
@@ -15,6 +16,7 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
+    sync::atomic::Ordering,
 };
 
 pub struct Workspace {
@@ -274,7 +276,7 @@ impl Workspace {
                     "{path:?} changed before it could be staged"
                 );
                 upload(
-                    &file,
+                    file,
                     *hash,
                     (&self.config.chunking, self.config.compression),
                     remote,
@@ -308,6 +310,7 @@ impl Workspace {
         directory: Option<&str>,
         into: Option<&str>,
         remote: &dyn Fn() -> Result<&'a dyn Store>,
+        jobs: u8,
         quiet: bool,
     ) -> Result<()> {
         ensure!(
@@ -349,35 +352,58 @@ impl Workspace {
         remote.begin_publish(lease.as_deref())?;
         let tick = || lease.as_deref().map_or(Ok(()), Lease::check);
         let mut published = BTreeSet::new();
-        for (path, file) in &files {
-            let target = format!("{destination}/{path}");
-            tick()?;
-            let (hash, snapshot) = (|| {
-                let source = remote.open_enrollment_file(directory, path, file)?;
-                snapshot_stream(source, file.size, &self.state.directory, &tick)
-            })()
-            .with_context(|| format!("read enrollment source {path:?}"))?;
-            ensure!(
-                self.desired
-                    .get(&target)
-                    .is_none_or(|locked| *locked == hash),
-                "destination {target:?} is already recorded with different content; choose a different --into directory"
-            );
-            if published.insert(hash) {
-                upload(
-                    &snapshot,
-                    hash,
-                    (&self.config.chunking, self.config.compression),
-                    remote,
-                    &self.state.cache,
-                    lease.as_deref(),
-                )?;
-            }
-            next.insert(target, hash);
-            if !quiet {
-                eprintln!("Verified {path}");
-            }
-        }
+        let total = files.values().try_fold(0u64, |total, file| {
+            total
+                .checked_add(file.size)
+                .context("enrollment download size overflow")
+        })?;
+        let transfers = Transfers::new(total, quiet);
+        let workdir = &self.state.directory;
+        downloads::parallel(
+            jobs,
+            files.iter(),
+            |(path, file), cancelled| {
+                let span = tracing::debug_span!("source_download", %path);
+                let _guard = span.enter();
+                let transfer = transfers.start(path.clone(), file.size, Some(file.size));
+                let (hash, snapshot) = (|| {
+                    let source = remote.open_enrollment_file(directory, path, file)?;
+                    snapshot_stream(transfer.reader(source), file.size, workdir, &|| {
+                        ensure!(
+                            !cancelled.load(Ordering::Relaxed),
+                            "enrollment download cancelled"
+                        );
+                        Ok(())
+                    })
+                })()
+                .with_context(|| format!("read enrollment source {path:?}"))?;
+                transfer.finish();
+                Ok((path, hash, snapshot))
+            },
+            |(path, hash, snapshot)| {
+                let target = format!("{destination}/{path}");
+                ensure!(
+                    self.desired
+                        .get(&target)
+                        .is_none_or(|locked| *locked == hash),
+                    "destination {target:?} is already recorded with different content; choose a different --into directory"
+                );
+                if published.insert(hash) {
+                    upload(
+                        snapshot,
+                        hash,
+                        (&self.config.chunking, self.config.compression),
+                        remote,
+                        &self.state.cache,
+                        lease.as_deref(),
+                    )?;
+                }
+                next.insert(target, hash);
+                Ok(())
+            },
+            tick,
+        )?;
+        transfers.summarize("files");
         ensure!(
             remote.enrollment_files(directory, &tick)? == files,
             "source directory changed during enrollment. Rerun kiste enroll"
@@ -533,6 +559,7 @@ impl Workspace {
         &mut self,
         remote: &dyn Fn() -> Result<&'a dyn Store>,
         restore_missing: bool,
+        jobs: u8,
         quiet: bool,
     ) -> Result<()> {
         let local = LocalTree::load(&self.files, &self.config)?;
@@ -610,39 +637,43 @@ impl Workspace {
             cache: &self.state.cache,
             remote,
         };
-        let worktrees = plan
-            .values()
-            .any(|(_, hash)| hash.is_some())
+        let writes = plan.values().filter(|(_, hash)| hash.is_some()).count();
+        let worktrees = (writes != 0)
             .then(|| Worktrees::discover(&self.root))
             .flatten();
         let mut staged = BTreeMap::new();
+        let mut prepared = BTreeMap::new();
         for (path, (_, to)) in &plan {
             let Some(hash) = *to else { continue };
-            if let std::collections::btree_map::Entry::Vacant(entry) = staged.entry(hash) {
-                let file = if let Some(file) =
-                    worktrees.as_ref().and_then(|trees| trees.stage(path, hash))
-                {
-                    file
-                } else {
-                    let mut file = match worktrees
-                        .as_ref()
-                        .and_then(|trees| trees.temporary_file().ok())
-                    {
-                        Some(file) => file,
-                        None => tempfile::NamedTempFile::new_in(&self.state.directory)?,
-                    };
-                    content.materialize(hash, file.as_file_mut())?;
-                    file.into_file()
-                };
-                entry.insert(file);
+            if staged.contains_key(&hash) || prepared.contains_key(&hash) {
+                continue;
+            }
+            if let Some(file) = worktrees.as_ref().and_then(|trees| trees.stage(path, hash)) {
+                staged.insert(hash, file);
+            } else {
+                prepared.insert(hash, (path.as_str(), content.prepare(hash)?));
             }
         }
+        content.download_chunks(
+            prepared.values().map(|(path, file)| (*path, file)),
+            jobs,
+            quiet,
+        )?;
+        for (hash, (_, prepared)) in prepared {
+            let mut file = match worktrees
+                .as_ref()
+                .and_then(|trees| trees.temporary_file().ok())
+            {
+                Some(file) => file,
+                None => tempfile::NamedTempFile::new_in(&self.state.directory)?,
+            };
+            content.write_prepared(prepared, file.as_file_mut())?;
+            staged.insert(hash, file.into_file());
+        }
         self.check_revision()?;
+        let removed = deletes.len();
         for path in deletes {
             self.apply_sync(path, plan[path].0, None, None)?;
-            if !quiet {
-                eprintln!("Removed {path}");
-            }
         }
         for dir in remove_dirs.iter().rev() {
             self.check_revision()?;
@@ -667,9 +698,6 @@ impl Workspace {
                     Some(*hash),
                     Some((&staged[hash], worktrees.as_ref())),
                 )?;
-                if !quiet {
-                    eprintln!("Materialized {path}");
-                }
             }
         }
         self.check_revision()?;
@@ -678,7 +706,11 @@ impl Workspace {
                 self.baseline.record(path, hash);
             }
         }
-        self.state.save_baseline(&self.baseline)
+        self.state.save_baseline(&self.baseline)?;
+        if !quiet && (writes != 0 || removed != 0) {
+            eprintln!("Materialized {writes} files and removed {removed} files.");
+        }
+        Ok(())
     }
 
     fn apply_sync(

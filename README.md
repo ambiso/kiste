@@ -38,13 +38,21 @@ Run commands from the project root or a subdirectory. Kiste searches upward for 
 
 Sync preflights conflicts and stages verified replacement bytes. It removes only unchanged, previously materialized files and removes empty directories when needed for a file/directory transition. Close editors and the game during revision switches. Kiste’s workspace lock coordinates Kiste processes. Other programs can still change files in the interval between a check and a filesystem operation.
 
+`kiste sync` downloads missing chunks in parallel. `kiste enroll` downloads original files in parallel. Both default to four simultaneous downloads. Set `--jobs 1` to download one at a time or choose up to 16. In a terminal, the active downloads appear above a total measured in uncompressed bytes. Completed rows clear, and the final summary shows transferred bytes, duration, and average speed. Use `--quiet` to suppress progress and `RUST_LOG=kiste=debug` to log individual transfer timings.
+
 Git worktrees configured for the same store share the per-user object cache. During sync, Kiste tries to clone a file from the same relative path in a sibling worktree and verifies the clone against `kiste.lock`. On volumes with copy-on-write cloning, those files share disk blocks until edited. On Windows, same-volume worktrees can also share newly materialized assets as write-protected hard links. Use `kiste unprotect` before editing those files. [Windows worktree behavior](docs/windows.md)
 
 See [Nextcloud setup and remote GC](docs/nextcloud.md), [configuration and object formats](docs/format-v1.md), and [Windows distribution and launcher integration](docs/windows.md).
 
 ## Development
 
-Build with Rust 1.91 or newer and a C toolchain for zstd. Run `cargo test --locked` and `cargo clippy --locked --all-targets -- -D warnings`. Use `nix develop` for development tools, `nix build` for the Linux package, and `nix flake check` for the Nix-built test suite. If using direnv, review `.envrc` and run `direnv allow` once.
+Use `nix build` for the Linux package and `nix flake check` for the Nix-built test suite. Run development tools through the Nix dev shell. If using direnv, review `.envrc` and run `direnv allow` once.
+
+```sh
+nix develop --command cargo fmt --check
+nix develop --command cargo test --locked
+nix develop --command cargo clippy --locked --all-targets -- -D warnings
+```
 
 Nix builds Rust dependencies individually using crate2nix. Regenerate the checked-in graph after changing Cargo manifests or `Cargo.lock`.
 
@@ -53,7 +61,7 @@ nix develop --command crate2nix generate -f Cargo.toml \
   -o nix/crate2nix/Cargo.nix -h nix/crate2nix/crate-hashes.json
 ```
 
-Run `cargo deny --locked check` and `cargo audit --file Cargo.lock --deny unsound` to check dependencies. CI runs both commands, and the Nix development shell provides both tools.
+Run `nix develop --command cargo deny --locked check` and `nix develop --command cargo audit --file Cargo.lock --deny unsound` to check dependencies. CI runs both checks.
 
 Windows and Linux CI build portable binaries and generate SHA-256 checksums as workflow artifacts. Public package naming and release signing remain owner decisions.
 

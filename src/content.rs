@@ -1,5 +1,6 @@
 use crate::{
     config::{Chunking, Compression},
+    downloads::{self, Transfers},
     fsutil,
     model::{CHUNK_LIMIT, Chunk, DESCRIPTOR_LIMIT, Descriptor, FILE_LIMIT, Hash},
     storage::{Kind, Lease, Object, Store},
@@ -8,8 +9,9 @@ use anyhow::{Context, Result, bail, ensure};
 use fastcdc::v2020::StreamCDC;
 use sha2::{Digest as _, Sha256};
 use std::{
+    collections::{BTreeMap, btree_map::Entry},
     fs::{self, File},
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -183,16 +185,112 @@ pub struct Content<'a, 'store> {
     pub remote: &'a dyn Fn() -> Result<&'store dyn Store>,
 }
 
+pub struct PreparedFile {
+    hash: Hash,
+    descriptor: Descriptor,
+    new_descriptor: Option<Vec<u8>>,
+}
+
+struct ChunkDownload<'a> {
+    chunk: &'a Chunk,
+    path: &'a str,
+    index: usize,
+    count: usize,
+}
+
 impl Content<'_, '_> {
     pub fn materialize(&self, hash: Hash, writer: impl Write) -> Result<()> {
+        self.write_prepared(self.prepare(hash)?, writer)
+    }
+
+    pub fn prepare(&self, hash: Hash) -> Result<PreparedFile> {
         let key = object(Kind::File, hash);
         let (encoded, fetched) = self
             .get(key)
             .with_context(|| format!("obtain descriptor {hash}"))?;
         let descriptor = Descriptor::parse(&encoded)?;
-        verify_file(
+        Ok(PreparedFile {
             hash,
-            &descriptor,
+            descriptor,
+            new_descriptor: fetched.then_some(encoded),
+        })
+    }
+
+    pub fn download_chunks<'a>(
+        &self,
+        files: impl Iterator<Item = (&'a str, &'a PreparedFile)>,
+        jobs: u8,
+        quiet: bool,
+    ) -> Result<()> {
+        let cache = self.cache;
+        let mut chunks = BTreeMap::new();
+        for (path, file) in files {
+            let count = file.descriptor.chunks.len();
+            for (index, chunk) in file.descriptor.chunks.iter().enumerate() {
+                match chunks.entry(chunk.sha256) {
+                    Entry::Occupied(entry) => {
+                        let existing: &ChunkDownload<'_> = entry.get();
+                        ensure!(
+                            existing.chunk.size == chunk.size,
+                            "conflicting raw sizes for chunk {}",
+                            chunk.sha256
+                        );
+                    }
+                    Entry::Vacant(entry) => {
+                        if cache.size(object(Kind::Chunk, chunk.sha256))?.is_none() {
+                            entry.insert(ChunkDownload {
+                                chunk,
+                                path,
+                                index,
+                                count,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let store = (self.remote)()?;
+        let total = chunks.values().try_fold(0u64, |total, job| {
+            total
+                .checked_add(job.chunk.size as u64)
+                .context("download size overflow")
+        })?;
+        let transfers = Transfers::new(total, quiet);
+        downloads::parallel(
+            jobs,
+            chunks.into_values(),
+            |job, _| {
+                let hash = job.chunk.sha256;
+                let span = tracing::debug_span!("chunk_download", %hash, path = job.path);
+                let _guard = span.enter();
+                let name = if job.count == 1 {
+                    job.path.to_owned()
+                } else {
+                    format!("{}/{} {}", job.index + 1, job.count, job.path)
+                };
+                let transfer = transfers.start(name, job.chunk.size as u64, None);
+                let bytes = store
+                    .download_chunk(hash, &transfer)?
+                    .with_context(|| format!("missing remote chunk {hash}"))?;
+                decode_chunk(&bytes, job.chunk)?;
+                cache.save(object(Kind::Chunk, hash), &bytes)?;
+                transfer.finish();
+                Ok(())
+            },
+            Ok,
+            || Ok(()),
+        )?;
+        transfers.summarize("chunks");
+        Ok(())
+    }
+
+    pub fn write_prepared(&self, file: PreparedFile, writer: impl Write) -> Result<()> {
+        verify_file(
+            file.hash,
+            &file.descriptor,
             |chunk| {
                 let key = object(Kind::Chunk, chunk.sha256);
                 let (bytes, fetched) = self
@@ -206,8 +304,8 @@ impl Content<'_, '_> {
             },
             writer,
         )?;
-        if fetched {
-            self.cache.save(key, &encoded)?;
+        if let Some(encoded) = file.new_descriptor {
+            self.cache.save(object(Kind::File, file.hash), &encoded)?;
         }
         Ok(())
     }
@@ -227,7 +325,7 @@ impl Content<'_, '_> {
     }
 }
 
-pub fn snapshot(source: File, workdir: &Path) -> Result<(Hash, tempfile::NamedTempFile)> {
+pub fn snapshot(source: File, workdir: &Path) -> Result<(Hash, File)> {
     let before = source.metadata()?;
     let staged = snapshot_stream(&source, before.len(), workdir, &|| Ok(()))?;
     let after = source.metadata()?;
@@ -243,9 +341,9 @@ pub fn snapshot_stream(
     size: u64,
     workdir: &Path,
     tick: &dyn Fn() -> Result<()>,
-) -> Result<(Hash, tempfile::NamedTempFile)> {
+) -> Result<(Hash, File)> {
     ensure!(size <= FILE_LIMIT, "file exceeds the v1 file size limit");
-    let mut temp = tempfile::NamedTempFile::new_in(workdir)?;
+    let mut temp = tempfile::tempfile_in(workdir)?;
     let hash = Hash::reader(Snapshot {
         reader: source.take(size + 1),
         writer: &mut temp,
@@ -253,9 +351,10 @@ pub fn snapshot_stream(
     })?;
     temp.flush()?;
     ensure!(
-        temp.as_file().metadata()?.len() == size,
+        temp.metadata()?.len() == size,
         "file size changed while being read"
     );
+    temp.rewind()?;
     Ok((hash, temp))
 }
 
@@ -275,7 +374,7 @@ impl<R: Read, W: Write> Read for Snapshot<'_, R, W> {
 }
 
 pub fn upload(
-    source: &tempfile::NamedTempFile,
+    source: File,
     hash: Hash,
     policy: (&Chunking, Compression),
     store: &dyn Store,
@@ -289,10 +388,9 @@ pub fn upload(
         verify_remote(store, hash, Some(&existing), Some(cache), &tick)?;
         return Ok(());
     }
-    let file: File = source.reopen()?;
-    let size = file.metadata()?.len();
+    let size = source.metadata()?.len();
     let (chunking, compression) = policy;
-    let stream = StreamCDC::new(file, chunking.min.0, chunking.avg.0, chunking.max.0);
+    let stream = StreamCDC::new(source, chunking.min.0, chunking.avg.0, chunking.max.0);
     let mut descriptor = Descriptor {
         version: 1,
         size,
