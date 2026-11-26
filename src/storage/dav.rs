@@ -7,7 +7,7 @@ use crate::{
     config::{url_path, valid_file_id},
     fsutil,
     model::{CHUNK_LIMIT, DESCRIPTOR_LIMIT, FILE_LIMIT, Hash, LOCK_LIMIT, portable},
-    transfers::{Download, Upload},
+    transfers::{ReadProgress, Upload, track_read},
 };
 use anyhow::{Context, Result, ensure};
 use bytes::{Buf, Bytes};
@@ -210,7 +210,7 @@ impl Dav {
   </d:basicsearch>
 </d:searchrequest>"#
         );
-        let resources = Self::retry_read(|| {
+        let resources = Self::retry_read(None, || {
             let response = Self::send(
                 self.request("SEARCH", dav_root)
                     .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
@@ -349,13 +349,13 @@ impl Dav {
     fn read_response(
         response: Response,
         limit: usize,
-        download: Option<&Download<'_>>,
+        download: Option<&dyn ReadProgress>,
     ) -> Result<Vec<u8>> {
         let expected = response.content_length();
         let bytes = match download {
             Some(download) => {
                 download.start_body(expected);
-                fsutil::read_limited(download.reader(response), limit)
+                fsutil::read_limited(track_read(response, download), limit)
             }
             None => fsutil::read_limited(response, limit),
         }
@@ -387,10 +387,17 @@ impl Dav {
         anyhow::anyhow!("{action}: HTTP {} ({advice})", status.as_u16())
     }
 
-    fn retry_read<T>(mut request: impl FnMut() -> Result<T>) -> Result<T> {
+    fn retry_read<T>(
+        download: Option<&dyn ReadProgress>,
+        mut request: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
         for delay in [1, 2] {
             match request() {
                 Err(err) if err.downcast_ref::<Interrupted>().is_some() || is_busy(&err) => {
+                    if let Some(download) = download {
+                        download.retrying();
+                        tracing::warn!(error = %err, retry_in_seconds = delay, "retrying WebDAV read");
+                    }
                     thread::sleep(Duration::from_secs(delay))
                 }
                 result => return result,
@@ -407,9 +414,9 @@ impl Dav {
         &self,
         url: &Url,
         limit: usize,
-        download: Option<&Download<'_>>,
+        download: Option<&dyn ReadProgress>,
     ) -> Result<Option<Vec<u8>>> {
-        Self::retry_read(|| {
+        Self::retry_read(download, || {
             let response = Self::send(
                 self.request("GET", url)
                     .header(header::CACHE_CONTROL, "no-cache"),
@@ -576,7 +583,7 @@ impl Dav {
         children: bool,
         properties: &'static str,
     ) -> Result<Option<Vec<Property>>> {
-        Self::retry_read(|| {
+        Self::retry_read(None, || {
             let response = Self::send(
                 self.request("PROPFIND", url)
                     .header("Depth", if children { "1" } else { "0" })
@@ -927,7 +934,7 @@ impl Store for Dav {
         )
     }
 
-    fn download_chunk(&self, hash: Hash, download: &Download<'_>) -> Result<Option<Vec<u8>>> {
+    fn download_chunk(&self, hash: Hash, download: &dyn ReadProgress) -> Result<Option<Vec<u8>>> {
         let key = Object {
             kind: Kind::Chunk,
             hash,

@@ -252,14 +252,36 @@ pub struct Download<'a> {
     done: bool,
 }
 
-impl Download<'_> {
-    pub fn start_body(&self, size: Option<u64>) {
+pub trait ReadProgress {
+    fn start_body(&self, size: Option<u64>);
+    fn advance(&self, bytes: u64);
+    fn retrying(&self);
+}
+
+impl ReadProgress for Download<'_> {
+    fn start_body(&self, size: Option<u64>) {
         // A retried GET starts a fresh response. Remove the previous attempt's progress.
         self.rollback();
         self.size.set(size);
         self.position.set(0);
     }
 
+    fn advance(&self, bytes: u64) {
+        let position = self.position.get() + bytes;
+        self.position.set(position);
+        if let Some(size) = self.size.get().filter(|&size| size != 0) {
+            let credited =
+                (u128::from(position.min(size)) * u128::from(self.raw) / u128::from(size)) as u64;
+            self.credit(credited - self.credited.replace(credited));
+        }
+    }
+
+    fn retrying(&self) {
+        self.rollback();
+    }
+}
+
+impl Download<'_> {
     fn rollback(&self) {
         let bytes = self.credited.replace(0);
         self.transfers.total.dec(bytes);
@@ -272,23 +294,6 @@ impl Download<'_> {
         self.transfers.total.inc(bytes);
         if let Some(bar) = &self.bar {
             bar.inc(bytes);
-        }
-    }
-
-    pub fn advance(&self, bytes: u64) {
-        let position = self.position.get() + bytes;
-        self.position.set(position);
-        if let Some(size) = self.size.get().filter(|&size| size != 0) {
-            let credited =
-                (u128::from(position.min(size)) * u128::from(self.raw) / u128::from(size)) as u64;
-            self.credit(credited - self.credited.replace(credited));
-        }
-    }
-
-    pub fn reader<'a>(&'a self, source: impl Read + 'a) -> impl Read + 'a {
-        TrackedReader {
-            source,
-            transfer: self,
         }
     }
 
@@ -313,16 +318,20 @@ impl Download<'_> {
     }
 }
 
-struct TrackedReader<'a, 'batch, R> {
-    source: R,
-    transfer: &'a Download<'batch>,
+pub fn track_read(source: impl Read, progress: &dyn ReadProgress) -> impl Read {
+    TrackedReader { source, progress }
 }
 
-impl<R: Read> Read for TrackedReader<'_, '_, R> {
+struct TrackedReader<'a, R> {
+    source: R,
+    progress: &'a dyn ReadProgress,
+}
+
+impl<R: Read> Read for TrackedReader<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let limit = buffer.len().min(64 * 1024);
         let count = self.source.read(&mut buffer[..limit])?;
-        self.transfer.advance(count as u64);
+        self.progress.advance(count as u64);
         Ok(count)
     }
 }
@@ -397,6 +406,17 @@ impl<'a> Upload<'a> {
         }
     }
 
+    pub fn read_chunk(&self, raw: u64) -> impl ReadProgress {
+        self.phase("Waiting");
+        VerificationRead {
+            bar: self.bar.as_ref(),
+            processed: self.processed.get(),
+            raw,
+            size: Cell::new(None),
+            position: Cell::new(0),
+        }
+    }
+
     pub fn body<R: Read>(
         &self,
         phase: &'static str,
@@ -412,6 +432,46 @@ impl<'a> Upload<'a> {
             position: 0,
             size,
             raw,
+        }
+    }
+}
+
+struct VerificationRead<'a> {
+    bar: Option<&'a ProgressBar>,
+    processed: u64,
+    raw: u64,
+    size: Cell<Option<u64>>,
+    position: Cell<u64>,
+}
+
+impl ReadProgress for VerificationRead<'_> {
+    fn start_body(&self, size: Option<u64>) {
+        self.size.set(size.filter(|size| *size != 0));
+        self.position.set(0);
+        if let Some(bar) = self.bar {
+            bar.set_position(self.processed);
+            bar.set_prefix("Reading");
+        }
+    }
+
+    fn advance(&self, bytes: u64) {
+        if let Some(bar) = self.bar {
+            let position = self.position.get() + bytes;
+            self.position.set(position);
+            let raw = if let Some(size) = self.size.get() {
+                (u128::from(position.min(size)) * u128::from(self.raw) / u128::from(size)) as u64
+            } else {
+                // Without Content-Length, count the encoded bytes until verification completes.
+                position.min(self.raw)
+            };
+            bar.set_position(self.processed + raw);
+        }
+    }
+
+    fn retrying(&self) {
+        if let Some(bar) = self.bar {
+            bar.set_position(self.processed);
+            bar.set_prefix("Retrying");
         }
     }
 }
@@ -499,6 +559,36 @@ pub fn parallel<T: Send, R: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_tracks_partial_reads_and_rolls_back_retries() {
+        let bar = ProgressBar::hidden();
+        let progress = Upload {
+            bar: Some(bar.clone()),
+            cancelled: None,
+            processed: Cell::new(100),
+        };
+        let download = progress.read_chunk(1000);
+        assert_eq!(bar.prefix(), "Waiting");
+
+        download.start_body(Some(500));
+        let mut reader = track_read(&[0; 500][..], &download);
+        reader.read_exact(&mut [0; 250]).unwrap();
+        assert_eq!(bar.prefix(), "Reading");
+        assert_eq!(bar.position(), 600);
+
+        download.retrying();
+        assert_eq!(bar.prefix(), "Retrying");
+        assert_eq!(bar.position(), 100);
+        download.start_body(None);
+        track_read(&[0; 500][..], &download)
+            .read_exact(&mut [0; 250])
+            .unwrap();
+        assert_eq!(bar.position(), 350);
+
+        progress.complete_chunk(1000);
+        assert_eq!(bar.position(), 1100);
+    }
 
     #[test]
     fn file_labels_shorten_directories_before_the_filename() {

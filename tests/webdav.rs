@@ -985,6 +985,31 @@ fn push_verifies_saved_files_in_parallel() {
     assert_eq!(fs::read(lockfile).unwrap(), pinned);
 }
 
+#[test]
+fn push_retries_a_truncated_chunk_during_verification() {
+    let fixture = Fixture::new(Locking::Real);
+    fs::write(fixture.root.join("assets/map"), b"published asset").unwrap();
+    fixture.ok(&["add", "--to-remote", "assets/map"]);
+    let chunk = {
+        let mut server = fixture.server.state.lock().unwrap();
+        let path = server
+            .nodes
+            .iter()
+            .find(|(path, node)| path.contains("/objects/kiste-v1/chunks/") && node.data.is_some())
+            .unwrap()
+            .0
+            .clone();
+        server.truncate_get = Some((path.clone(), 1));
+        path
+    };
+
+    fixture.ok(&["push"]);
+
+    let server = fixture.server.state.lock().unwrap();
+    assert_eq!(server.truncate_get, Some((chunk, 0)));
+    assert!(server.nodes.values().all(|node| node.token.is_none()));
+}
+
 #[cfg(unix)]
 #[test]
 fn ctrl_c_during_push_releases_the_store_lock() {

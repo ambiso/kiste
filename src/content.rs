@@ -224,9 +224,15 @@ pub fn verify_remote(
         |chunk| {
             tick()?;
             let key = object(Kind::Chunk, chunk.sha256);
-            let bytes = store
-                .get(key)?
-                .with_context(|| format!("missing remote chunk {}", chunk.sha256))?;
+            let bytes = if let Some(progress) = progress {
+                let bytes =
+                    store.download_chunk(chunk.sha256, &progress.read_chunk(chunk.size as u64))?;
+                progress.phase("Verifying");
+                bytes
+            } else {
+                store.get(key)?
+            }
+            .with_context(|| format!("missing remote chunk {}", chunk.sha256))?;
             let data = decode_chunk(&bytes, chunk)?;
             if let Some(cache) = cache {
                 cache.save(key, &bytes)?;
@@ -444,7 +450,9 @@ fn store_chunk(
 ) -> Result<Vec<u8>> {
     let key = object(Kind::Chunk, chunk.sha256);
     let existing = match store {
-        Some(store) => store.get(key)?,
+        Some(store) => {
+            store.download_chunk(chunk.sha256, &progress.read_chunk(chunk.size as u64))?
+        }
         None => cache.get(key)?,
     };
     let (bytes, decoded) = if let Some(bytes) = existing {
@@ -452,6 +460,7 @@ fn store_chunk(
         let decoded = decode_chunk(&bytes, chunk)?;
         (bytes, decoded)
     } else {
+        progress.phase("Checking");
         let bytes = encoded()?;
         let decoded = decode_chunk(&bytes, chunk)?;
         if let Some(store) = store

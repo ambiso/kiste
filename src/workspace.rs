@@ -11,7 +11,7 @@ use crate::{
     project_fs::{self, ProjectDir},
     state::{Baseline, Pending, State},
     storage::{Interrupted, Kind, Lease, Object, Store},
-    transfers::{self, Transfers, Upload},
+    transfers::{self, ReadProgress, Transfers, Upload},
     worktrees::{self, Worktrees},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -474,7 +474,12 @@ impl Workspace {
                 let read_source = || {
                     check_active()?;
                     let source = remote.open_enrollment_file(directory, path, file)?;
-                    snapshot_stream(transfer.reader(source), file.size, workdir, &check_active)
+                    snapshot_stream(
+                        transfers::track_read(source, &transfer),
+                        file.size,
+                        workdir,
+                        &check_active,
+                    )
                 };
                 let mut result = read_source();
                 for (retry, delay) in [1, 2].into_iter().enumerate() {

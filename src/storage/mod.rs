@@ -3,7 +3,7 @@ pub mod local;
 
 use crate::{
     model::Hash,
-    transfers::{Download, Upload},
+    transfers::{ReadProgress, Upload},
 };
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -79,7 +79,7 @@ pub trait Lease: Sync {
 pub trait Store: Sync {
     fn get(&self, object: Object) -> Result<Option<Vec<u8>>>;
 
-    fn download_chunk(&self, hash: Hash, transfer: &Download<'_>) -> Result<Option<Vec<u8>>> {
+    fn download_chunk(&self, hash: Hash, transfer: &dyn ReadProgress) -> Result<Option<Vec<u8>>> {
         let data = self.get(Object {
             kind: Kind::Chunk,
             hash,
