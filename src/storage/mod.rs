@@ -76,6 +76,8 @@ pub trait Lease {
 pub trait Store {
     fn get(&self, object: Object) -> Result<Option<Vec<u8>>>;
 
+    fn chunk_sizes(&self, hashes: &[Hash]) -> Result<BTreeMap<Hash, u64>>;
+
     /// True if this call published the bytes; false if the final name already exists.
     fn publish(&self, object: Object, bytes: &[u8], guard: Option<&dyn Lease>) -> Result<bool>;
 

@@ -3,6 +3,7 @@
 mod auth;
 mod config;
 mod content;
+mod du;
 mod fsutil;
 mod gc;
 mod model;
@@ -135,6 +136,8 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Show the size of locked assets before and after deduplication and compression.
+    Du,
     /// Verify working files and their cached content, or fully verify the remote objects.
     Verify {
         #[arg(long, conflicts_with = "clean")]
@@ -431,6 +434,14 @@ fn run(cli: Cli) -> Result<()> {
         Action::Sync { restore_missing } => workspace.sync(&remote, *restore_missing, cli.quiet),
         Action::Unprotect { paths } => workspace.unprotect(paths, &cwd, cli.quiet),
         Action::Status { json } => workspace.status(*json, cli.quiet),
+        Action::Du => du::print(
+            &workspace,
+            if cli.offline || workspace.desired.is_empty() {
+                None
+            } else {
+                Some(remote()?)
+            },
+        ),
         Action::Verify { remote: true, .. } => workspace.verify(Some(remote()?), false, cli.quiet),
         Action::Verify { clean, .. } => workspace.verify(None, *clean, cli.quiet),
         Action::Gc(options) if options.local => gc::local(&workspace, options.execute, cli.quiet),

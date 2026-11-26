@@ -35,6 +35,19 @@ impl Cache {
         Ok(Some(fsutil::read(&path, limit)?))
     }
 
+    pub fn size(&self, object: Object) -> Result<Option<u64>> {
+        let path = self.path(object);
+        let Some(meta) = fsutil::check_path(&path)? else {
+            return Ok(None);
+        };
+        ensure!(
+            meta.is_file(),
+            "expected a cached file at {}",
+            path.display()
+        );
+        Ok(Some(meta.len()))
+    }
+
     fn save(&self, object: Object, bytes: &[u8]) -> Result<()> {
         let path = self.path(object);
         if fsutil::check_path(&path)?.is_some() {

@@ -172,6 +172,43 @@ fn revisions_dirty_files_deletions_and_offline_cache() {
 }
 
 #[test]
+fn du_reports_locked_bytes_and_the_actual_chunk_encoding_sizes() {
+    let project = Project::new();
+    let du = |args: &[&str]| String::from_utf8(project.ok(args).stdout).unwrap();
+    assert_eq!(
+        du(&["du", "--offline"]),
+        "Referenced files           0 B\nUnique raw chunks          0 B (0.0%)\nStored chunks              0 B (0.0%)\n"
+    );
+    project.asset("map", &[b'a'; 256]);
+    project.asset("copy", &[b'a'; 256]);
+    project.asset("raw", b"x");
+    project.ok(&["add", "assets"]);
+    project.asset("map", b"unrecorded change");
+    project.asset("untracked", &[b'b'; 1024]);
+
+    let stored: u64 = fs::read_dir(project.store.join("objects/kiste-v1/chunks"))
+        .unwrap()
+        .flat_map(|dir| fs::read_dir(dir.unwrap().path()).unwrap())
+        .map(|chunk| chunk.unwrap().metadata().unwrap().len())
+        .sum();
+    assert!(stored < 257);
+    let compression = (257 - stored) as f64 * 100.0 / 257.0;
+    let expected = format!(
+        "Referenced files           513 B\nUnique raw chunks          257 B (-49.9%)\nStored chunks              {stored} B (-{compression:.1}%)\n"
+    );
+    assert_eq!(du(&["du"]), expected);
+    assert_eq!(du(&["du", "--offline"]), expected);
+    project.ok(&["rm", "assets/map", "assets/copy"]);
+    assert_eq!(
+        du(&["du"]),
+        "Referenced files           1 B\nUnique raw chunks          1 B (0.0%)\nStored chunks              2 B (+100.0%)\n"
+    );
+    project.ok(&["gc", "--local", "--execute"]);
+    rejects(project.kiste(&["du", "--offline"]), "is not cached");
+    assert!(du(&["du"]).contains("2 B (+100.0%)"));
+}
+
+#[test]
 fn transitions_and_stale_add_are_safe() {
     let p = Project::new();
     p.asset("world", b"old");

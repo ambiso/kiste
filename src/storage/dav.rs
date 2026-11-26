@@ -32,6 +32,9 @@ const LEASE_MARGIN: Duration = Duration::from_secs(25);
 const PROPERTIES: &str = r#"<?xml version="1.0"?>
 <d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/>
 <d:getlastmodified/><d:getetag/></d:prop></d:propfind>"#;
+const SIZE_PROPERTIES: &str = r#"<?xml version="1.0"?>
+<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/>
+</d:prop></d:propfind>"#;
 const NEXTCLOUD_NS: &str = "http://owncloud.org/ns";
 const FILE_ID_PROPERTIES: &str = r#"<?xml version="1.0"?>
 <d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
@@ -713,6 +716,44 @@ impl Store for Dav {
                 Kind::Chunk => CHUNK_LIMIT + 1,
             },
         )
+    }
+
+    fn chunk_sizes(&self, hashes: &[Hash]) -> Result<BTreeMap<Hash, u64>> {
+        let mut shards = BTreeMap::<String, BTreeMap<String, Hash>>::new();
+        for &hash in hashes {
+            let name = hash.to_string();
+            let (prefix, suffix) = name.split_at(2);
+            shards
+                .entry(prefix.to_owned())
+                .or_default()
+                .insert(suffix.to_owned(), hash);
+        }
+
+        let mut sizes = BTreeMap::new();
+        for (prefix, wanted) in shards {
+            let url = url_path(
+                &self.base,
+                [
+                    OBJECTS_DIRECTORY,
+                    OBJECTS_NAMESPACE,
+                    Kind::Chunk.directory(),
+                    &prefix,
+                ],
+            );
+            let entries = self
+                .list_properties(&url, true, SIZE_PROPERTIES)?
+                .with_context(|| format!("missing chunk shard {prefix}"))?;
+            for entry in entries {
+                if let Some(&hash) = wanted.get(&entry.name) {
+                    ensure!(!entry.collection, "stored chunk {hash} is a DAV collection");
+                    let size = entry
+                        .size
+                        .with_context(|| format!("missing length for stored chunk {hash}"))?;
+                    sizes.insert(hash, size);
+                }
+            }
+        }
+        Ok(sizes)
     }
 
     fn publish(&self, object: Object, bytes: &[u8], guard: Option<&dyn Lease>) -> Result<bool> {

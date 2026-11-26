@@ -5,6 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     path::{Path, PathBuf},
 };
@@ -55,6 +56,22 @@ impl Store for Local {
             Kind::Chunk => CHUNK_LIMIT + 1,
         };
         Ok(Some(fsutil::read(&path, limit)?))
+    }
+
+    fn chunk_sizes(&self, hashes: &[Hash]) -> Result<BTreeMap<Hash, u64>> {
+        hashes
+            .iter()
+            .map(|&hash| {
+                let path = self.path(Object {
+                    kind: Kind::Chunk,
+                    hash,
+                });
+                let meta = fsutil::check_path(&path)?
+                    .with_context(|| format!("missing stored chunk {hash}"))?;
+                ensure!(meta.is_file(), "stored chunk {hash} is not a regular file");
+                Ok((hash, meta.len()))
+            })
+            .collect()
     }
 
     fn publish(&self, object: Object, bytes: &[u8], guard: Option<&dyn Lease>) -> Result<bool> {

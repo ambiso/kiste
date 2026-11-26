@@ -39,6 +39,7 @@ struct ServerState {
     locking: Locking,
     drop_delete_response: bool,
     corrupt_listing: bool,
+    reject_chunk_get: bool,
     rewrite_after_get: Option<(String, Vec<u8>)>,
     expired_request: Option<(PathBuf, Vec<u8>)>,
     intervening_add: bool,
@@ -195,6 +196,9 @@ impl ServerState {
         };
         let exists = self.nodes.contains_key(target);
         let response = match request.method.as_str() {
+            "GET" if self.reject_chunk_get && target.contains("/objects/kiste-v1/chunks/") => {
+                status(403)
+            }
             "GET" => {
                 if let Some(data) = self.nodes.get(target).and_then(|node| node.data.clone()) {
                     let etag = self.etag(target);
@@ -358,6 +362,7 @@ impl Server {
             locking,
             drop_delete_response: false,
             corrupt_listing: false,
+            reject_chunk_get: false,
             rewrite_after_get: None,
             expired_request: None,
             intervening_add: false,
@@ -787,6 +792,37 @@ fn enrolls_existing_nextcloud_files_and_syncs_from_published_objects() {
             .is_empty()
     );
     assert!(!fixture.root.join("assets/objects").exists());
+}
+
+#[test]
+fn du_reads_webdav_sizes_without_downloading_chunks() {
+    let fixture = Fixture::new(Locking::Real);
+    fs::write(fixture.root.join("assets/world"), [b'a'; 128]).unwrap();
+    fixture.ok(&["add", "assets"]);
+    let mut server = fixture.server.state.lock().unwrap();
+    server.reject_chunk_get = true;
+    let (path, size) = server
+        .nodes
+        .iter()
+        .filter(|(path, _)| path.contains("/objects/kiste-v1/chunks/"))
+        .find_map(|(path, resource)| {
+            resource
+                .data
+                .as_ref()
+                .map(|data| (path.clone(), data.len()))
+        })
+        .unwrap();
+    drop(server);
+    fixture.ok(&["gc", "--local", "--execute"]);
+    let output = fixture.ok(&["du"]);
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("128 B (0.0%)"));
+    assert!(report.contains(&format!("{size} B (-")));
+    fixture.server.state.lock().unwrap().nodes.remove(&path);
+    let output = fixture.kiste(&["du"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing stored chunk"));
 }
 
 #[test]

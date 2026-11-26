@@ -31,6 +31,7 @@ Run commands from the project root or a subdirectory. Kiste searches upward for 
 - `kiste sync --offline` uses the verified local cache. Use `--restore-missing` to restore locked files you deleted locally.
 - `kiste unprotect assets/path` makes a file or directory of assets independently writable before editing. It works offline and preserves local edits.
 - `kiste verify` checks working files and available cached objects for the current lockfile. Use `--clean` to check for untracked files, or `--remote` to verify entire files from the store.
+- `kiste du` shows the original size of all paths in `kiste.lock`, the raw size of unique chunks, and their stored size. Each percentage compares with the preceding row. Stored sizes include encoding bytes and exclude file descriptors and storage overhead. `kiste du --offline` uses the local object cache.
 - `kiste gc --local` previews pruning this store’s cache. Use `--execute` to prune it. Future materialization may need the remote store.
 
 Sync preflights conflicts and stages verified replacement bytes. It removes only unchanged, previously materialized files and removes empty directories when needed for a file/directory transition. Close editors and the game during revision switches. Kiste’s workspace lock coordinates Kiste processes. Other programs can still change files in the interval between a check and a filesystem operation.
