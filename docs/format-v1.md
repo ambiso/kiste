@@ -20,6 +20,8 @@
 
 Nextcloud storage requires `file_id` or `directory`. The `file_id` is Nextcloud’s numeric `oc:fileid` expressed as a decimal string. The server URL and file ID identify the store across account-specific mount paths. In a path-based configuration, `directory` is relative to the account’s Nextcloud Files root. When both fields are present, `directory` identifies path-based history for remote GC. `--directory` supplies an account-specific path, which Kiste verifies against `file_id` when configured. The optional `storage.id` remains a project-defined label that can distinguish otherwise identical store configurations.
 
+Generic WebDAV uses `storage = { type = 'webdav, url = "https://dav.example.org/project-assets" }`. Set `url` to the full HTTPS URL of an existing collection. Kiste uses it as the base for all object paths. Credentials are provided separately through `--credentials-stdin` or `kiste login`. The server must support reading and listing collections and moving staged files into place. Remote GC uses the same lock and retention policy for either WebDAV backend.
+
 `compression` accepts `'zstd` or `'none`. Chunk sizes accept integer bytes or a string using `B`, `KiB`, or `MiB`. FastCDC v2020 permits a minimum of 64 B to 1 MiB, average of 256 B to 4 MiB, and maximum of 1 KiB to 16 MiB, with min ≤ avg ≤ max.
 
 For a local filesystem store, set `storage = { type = 'local, directory = "/absolute/path" }` or use `kiste init local PATH`. Create the directory before initializing. Use a separate directory from the project. Local storage shares the object format and coordinates writers and maintenance through an OS file lock. Use it on filesystems that provide reliable file locking.

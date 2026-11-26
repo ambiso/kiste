@@ -104,7 +104,7 @@ pub trait Store {
         _directory: Option<&str>,
         _tick: &dyn Fn() -> Result<()>,
     ) -> Result<BTreeMap<String, EnrollmentFile>> {
-        bail!("remote directory enrollment requires Nextcloud storage")
+        bail!("remote directory enrollment requires WebDAV storage")
     }
 
     fn open_enrollment_file(
@@ -113,7 +113,7 @@ pub trait Store {
         _path: &str,
         _file: &EnrollmentFile,
     ) -> Result<Box<dyn Read>> {
-        bail!("remote directory enrollment requires Nextcloud storage")
+        bail!("remote directory enrollment requires WebDAV storage")
     }
 
     fn inventory(&self, tick: &dyn Fn() -> Result<()>) -> Result<Vec<Listed>>;

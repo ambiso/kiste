@@ -3,7 +3,7 @@ use super::{
     Store,
 };
 use crate::{
-    auth::{self, Credentials, HTTP_TIMEOUT},
+    auth::{self, BasicCredentials, Credentials, HTTP_TIMEOUT},
     config::{url_path, valid_file_id},
     fsutil,
     model::{CHUNK_LIMIT, DESCRIPTOR_LIMIT, FILE_LIMIT, Hash, LOCK_LIMIT, portable},
@@ -46,7 +46,7 @@ const GUARD_CONTENT: &[u8] = b"kiste store coordination v1\n";
 
 pub struct Dav {
     client: Client,
-    credentials: Credentials,
+    credentials: Option<BasicCredentials>,
     base: Url,
     file_id: Option<String>,
     collections: RefCell<BTreeSet<String>>,
@@ -76,7 +76,7 @@ pub fn is_busy(err: &anyhow::Error) -> bool {
 }
 
 impl Dav {
-    pub fn new(
+    pub fn nextcloud(
         client: Client,
         credentials: Credentials,
         directory: Option<&str>,
@@ -89,13 +89,15 @@ impl Dav {
         let base = directory
             .map(|path| url_path(&files_root, path.split('/')))
             .unwrap_or_else(|| files_root.clone());
-        let mut dav = Self {
+        let mut dav = Self::webdav(
             client,
-            credentials,
             base,
-            file_id: file_id.map(str::to_owned),
-            collections: RefCell::new(BTreeSet::new()),
-        };
+            Some(BasicCredentials {
+                username: credentials.login_name,
+                password: credentials.app_password,
+            }),
+        );
+        dav.file_id = file_id.map(str::to_owned);
         if let Some(file_id) = file_id
             && !explicit_directory
         {
@@ -103,6 +105,28 @@ impl Dav {
         }
         dav.check_folder_id()?;
         Ok(dav)
+    }
+
+    pub fn webdav(client: Client, base: Url, credentials: Option<BasicCredentials>) -> Self {
+        Self {
+            client,
+            credentials,
+            base,
+            file_id: None,
+            collections: RefCell::new(BTreeSet::new()),
+        }
+    }
+
+    pub fn check_collection(&self) -> Result<()> {
+        let entry = self
+            .list_properties(&self.base, false, SIZE_PROPERTIES)?
+            .and_then(|mut entries| entries.pop())
+            .context("WebDAV storage collection is missing")?;
+        ensure!(
+            entry.collection,
+            "WebDAV storage URL must point to a collection"
+        );
+        Ok(())
     }
 
     fn check_folder_id(&self) -> Result<()> {
@@ -171,15 +195,16 @@ impl Dav {
     }
 
     fn request(&self, method: &str, url: &Url) -> RequestBuilder {
-        self.client
-            .request(
-                Method::from_bytes(method.as_bytes()).expect("static DAV method"),
-                url.clone(),
-            )
-            .basic_auth(
-                &self.credentials.login_name,
-                Some(&self.credentials.app_password),
-            )
+        let request = self.client.request(
+            Method::from_bytes(method.as_bytes()).expect("static DAV method"),
+            url.clone(),
+        );
+        match &self.credentials {
+            Some(credentials) => {
+                request.basic_auth(&credentials.username, Some(&credentials.password))
+            }
+            None => request,
+        }
     }
 
     fn send(request: RequestBuilder, action: &str) -> Result<Response> {
@@ -229,14 +254,14 @@ impl Dav {
 
     fn failure(action: &str, status: StatusCode) -> anyhow::Error {
         let advice = match status.as_u16() {
-            401 => "check the Nextcloud login or app password",
+            401 => "check the storage credentials or use --credentials-stdin",
             403 => "check permissions for the shared folder",
             404 => "check the share mount and object path",
             409 => "check the destination collection",
             412 => "the resource or lock changed; start the operation again",
             423 => return Busy.into(),
             507 => "free space or increase the server storage quota",
-            301..=399 => "configure the canonical Nextcloud URL; redirects are disabled",
+            301..=399 => "configure the canonical storage URL because redirects are disabled",
             _ => "check the WebDAV server configuration",
         };
         anyhow::anyhow!("{action}: HTTP {} ({advice})", status.as_u16())
@@ -434,7 +459,7 @@ impl Dav {
         let Some(directory) = directory else {
             return Ok(self.base.clone());
         };
-        portable(directory).context("invalid Nextcloud source directory")?;
+        portable(directory).context("invalid WebDAV source directory")?;
         let parts = directory.split('/');
         ensure!(
             !parts.clone().next().is_some_and(is_object_directory),
@@ -848,7 +873,7 @@ impl Store for Dav {
         while let Some((url, prefix)) = pending.pop() {
             tick()?;
             let entries = self.list(&url, true)?.with_context(|| {
-                format!("Nextcloud enrollment directory is missing: {directory:?} {prefix:?}")
+                format!("WebDAV enrollment collection is missing: {directory:?} {prefix:?}")
             })?;
             for item in entries {
                 if directory.is_none() && prefix.is_empty() && is_object_directory(&item.name) {
@@ -930,7 +955,7 @@ impl Store for Dav {
     fn inventory(&self, tick: &dyn Fn() -> Result<()>) -> Result<Vec<Listed>> {
         let parts = self
             .list(&self.base, true)?
-            .context("Nextcloud storage directory is missing")?;
+            .context("WebDAV storage collection is missing")?;
         let Some(objects) = collection(&parts, OBJECTS_DIRECTORY)? else {
             return Ok(Vec::new());
         };
@@ -1108,10 +1133,15 @@ fn status_code(status: &str) -> Result<u16> {
 }
 
 fn href_segments(href: &Url) -> Result<Vec<String>> {
-    let path = href.path().trim_end_matches('/');
-    path.strip_prefix('/')
+    let path = href
+        .path()
+        .strip_prefix('/')
         .context("invalid DAV href path")?
-        .split('/')
+        .trim_end_matches('/');
+    if path.is_empty() {
+        return Ok(Vec::new());
+    }
+    path.split('/')
         .map(|part| {
             let part = percent_decode_str(part).decode_utf8()?.into_owned();
             ensure!(
@@ -1134,6 +1164,18 @@ fn strong_etag(value: &str) -> bool {
             v.bytes()
                 .all(|c| (0x21..=0x7e).contains(&c) && !b"\",\\".contains(&c))
         })
+}
+
+fn listing_etag(value: &str) -> Option<String> {
+    if strong_etag(value) {
+        return Some(value.to_owned());
+    }
+    // Some servers send the opaque token in PROPFIND and quote it in HTTP headers.
+    (!value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte)))
+    .then(|| format!("\"{value}\""))
 }
 
 struct Property {
@@ -1275,18 +1317,18 @@ fn parse_resources(url: &Url, bytes: &[u8]) -> Result<Vec<(Vec<String>, Property
                             .and_then(|s| httpdate::parse_http_date(s.trim()).ok())
                     }
                     "getetag" => {
-                        etag = property
-                            .text()
-                            .map(str::trim)
-                            .filter(|s| strong_etag(s))
-                            .map(str::to_string)
+                        etag = property.text().map(str::trim).and_then(listing_etag);
                     }
                     _ => {}
                 }
             }
         }
         let collection = types.context("DAV listing lacks a successful resourcetype property")?;
-        let name = path.last().context("empty DAV href")?.clone();
+        ensure!(
+            !path.is_empty() || collection,
+            "DAV root resource is not a collection"
+        );
+        let name = path.last().cloned().unwrap_or_default();
         entries.push((
             path,
             Property {

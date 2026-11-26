@@ -14,6 +14,7 @@ use std::{
 };
 
 const ROOT: &str = "/remote.php/dav/files/owner/Shared%20assets";
+const GENERIC_ROOT: &str = "/team/project%20assets";
 const GUARD: &str = "kiste-maintenance-lock";
 const STAMP: &str = "kiste-publication-stamp";
 const LAST_MODIFIED: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
@@ -35,6 +36,7 @@ struct Resource {
 
 struct ServerState {
     nodes: BTreeMap<String, Resource>,
+    root: &'static str,
     sequence: usize,
     locking: Locking,
     drop_delete_response: bool,
@@ -150,6 +152,11 @@ impl ServerState {
                 None => ("<d:collection/>", String::new()),
             };
             let etag = self.etag(path);
+            let etag = if self.root == GENERIC_ROOT {
+                etag.trim_matches('"')
+            } else {
+                &etag
+            };
             let id = node.etag;
             body.push_str(&format!("<d:response><d:href>{path}</d:href><d:propstat><d:prop><d:resourcetype>{kind}</d:resourcetype>{length}<d:getlastmodified>{LAST_MODIFIED}</d:getlastmodified><d:getetag>{etag}</d:getetag><oc:fileid>{id}</oc:fileid></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"));
         }
@@ -187,6 +194,7 @@ impl ServerState {
 
     fn respond(&mut self, request: Request) -> Option<Response> {
         let target = &request.path;
+        let root = self.root;
         let get = |header: &str| {
             request
                 .headers
@@ -195,6 +203,9 @@ impl ServerState {
                 .unwrap_or_default()
         };
         let exists = self.nodes.contains_key(target);
+        if root == GENERIC_ROOT && get("authorization") != "Basic b3duZXI6Zml4dHVyZS1vbmx5" {
+            return Some(status(401));
+        }
         let response = match request.method.as_str() {
             "GET" if self.reject_chunk_get && target.contains("/objects/kiste-v1/chunks/") => {
                 status(403)
@@ -229,7 +240,7 @@ impl ServerState {
             }
             "PUT" if target.ends_with(STAMP) => {
                 if matches!(self.locking, Locking::Real | Locking::Unfenced) {
-                    let guard = &self.nodes[&format!("{ROOT}/objects/kiste-v1/{GUARD}")];
+                    let guard = &self.nodes[&format!("{root}/objects/kiste-v1/{GUARD}")];
                     assert!(get("if").contains(guard.token.as_ref().unwrap()));
                 }
                 self.insert(target, Some(request.body));
@@ -244,7 +255,7 @@ impl ServerState {
             "MOVE" => {
                 assert_eq!(get("overwrite"), "F");
                 if matches!(self.locking, Locking::Real | Locking::Unfenced) {
-                    let guard = &self.nodes[&format!("{ROOT}/objects/kiste-v1/{GUARD}")];
+                    let guard = &self.nodes[&format!("{root}/objects/kiste-v1/{GUARD}")];
                     assert!(get("if").contains(guard.token.as_ref().unwrap()));
                 }
                 let destination = url::Url::parse(get("destination")).unwrap();
@@ -303,7 +314,7 @@ impl ServerState {
                 assert_eq!(get("if-match"), self.etag(target));
                 if target.contains("/objects/kiste-v1/tmp/") {
                     if self.locking == Locking::Real {
-                        let guard = &self.nodes[&format!("{ROOT}/objects/kiste-v1/{GUARD}")];
+                        let guard = &self.nodes[&format!("{root}/objects/kiste-v1/{GUARD}")];
                         let candidate = &self.nodes[target];
                         assert!(get("if").contains(candidate.token.as_ref().unwrap()));
                         if !get("if").contains(guard.token.as_ref().unwrap()) {
@@ -314,7 +325,7 @@ impl ServerState {
                     return Some(status(204));
                 }
                 if self.locking == Locking::Real {
-                    let guard = &self.nodes[&format!("{ROOT}/objects/kiste-v1/{GUARD}")];
+                    let guard = &self.nodes[&format!("{root}/objects/kiste-v1/{GUARD}")];
                     let candidate = &self.nodes[target];
                     assert!(get("if").contains(guard.token.as_ref().unwrap()));
                     assert!(get("if").contains(candidate.token.as_ref().unwrap()));
@@ -331,7 +342,7 @@ impl ServerState {
                             node.token = None;
                         }
                         let stamp = uuid::Uuid::new_v4().to_string().into_bytes();
-                        self.insert(&format!("{ROOT}/objects/kiste-v1/{STAMP}"), Some(stamp));
+                        self.insert(&format!("{root}/objects/kiste-v1/{STAMP}"), Some(stamp));
                         return Some(status(412));
                     }
                     self.guarded_deletes += 1;
@@ -352,12 +363,13 @@ impl ServerState {
 }
 
 impl Server {
-    fn new(locking: Locking) -> Self {
+    fn new(locking: Locking, root: &'static str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let mut initial = ServerState {
             nodes: BTreeMap::new(),
+            root,
             sequence: 0,
             locking,
             drop_delete_response: false,
@@ -371,7 +383,7 @@ impl Server {
             successful_deletes: Vec::new(),
             guarded_deletes: 0,
         };
-        initial.insert(ROOT, None);
+        initial.insert(root, None);
         let state = Arc::new(Mutex::new(initial));
         let stop = Arc::new(AtomicBool::new(false));
         let server_state = state.clone();
@@ -427,11 +439,16 @@ struct Fixture {
     history: PathBuf,
     state: PathBuf,
     server: Server,
+    webdav: bool,
 }
 
 impl Fixture {
     fn new(mode: Locking) -> Self {
-        let server = Server::new(mode);
+        Self::initialize(mode, false)
+    }
+
+    fn initialize(mode: Locking, webdav: bool) -> Self {
+        let server = Server::new(mode, if webdav { GENERIC_ROOT } else { ROOT });
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("project");
         let history = tmp.path().join("history");
@@ -444,15 +461,25 @@ impl Fixture {
             history,
             state,
             server,
+            webdav,
         };
-        fixture.ok(&[
-            "init",
-            "nextcloud",
-            "--server",
-            &fixture.server.url,
-            "--remote-directory",
-            "Shared assets",
-        ]);
+        if webdav {
+            fixture.ok(&[
+                "init",
+                "webdav",
+                "--url",
+                &format!("{}{GENERIC_ROOT}/", fixture.server.url),
+            ]);
+        } else {
+            fixture.ok(&[
+                "init",
+                "nextcloud",
+                "--server",
+                &fixture.server.url,
+                "--remote-directory",
+                "Shared assets",
+            ]);
+        }
         fixture
     }
 
@@ -477,9 +504,13 @@ impl Fixture {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let credentials = serde_json::json!({
-            "server": self.server.url, "loginName": "owner", "appPassword": "fixture-only", "uid": "owner",
-        });
+        let credentials = if self.webdav {
+            serde_json::json!({"username": "owner", "password": "fixture-only"})
+        } else {
+            serde_json::json!({
+                "server": self.server.url, "loginName": "owner", "appPassword": "fixture-only", "uid": "owner",
+            })
+        };
         // Local commands can exit without reading stdin.
         let _ = serde_json::to_writer(child.stdin.take().unwrap(), &credentials);
         child.wait_with_output().unwrap()
@@ -792,6 +823,50 @@ fn enrolls_existing_nextcloud_files_and_syncs_from_published_objects() {
             .is_empty()
     );
     assert!(!fixture.root.join("assets/objects").exists());
+}
+
+#[test]
+fn generic_webdav_enrolls_publishes_and_collects_only_managed_objects() {
+    let fixture = Fixture::initialize(Locking::Real, true);
+    let source = format!("{GENERIC_ROOT}/original.txt");
+    let original = b"original data in the collection";
+    fixture
+        .server
+        .state
+        .lock()
+        .unwrap()
+        .insert(&source, Some(original.to_vec()));
+    fixture.ok(&["enroll"]);
+    fixture.ok(&["sync"]);
+    assert_eq!(
+        fs::read(fixture.root.join("assets/original.txt")).unwrap(),
+        original
+    );
+
+    let replacement = fixture.root.join("assets/replacement.txt");
+    fs::write(&replacement, b"new managed data").unwrap();
+    fixture.ok(&["add", "assets/replacement.txt"]);
+    fixture.ok(&["rm", "assets/original.txt"]);
+    fixture.ok(&[
+        "gc",
+        "--remote",
+        "--root",
+        "kiste.lock",
+        "--execute",
+        "--maintenance",
+    ]);
+    {
+        let server = fixture.server.state.lock().unwrap();
+        assert_eq!(
+            server.nodes[&source].data.as_deref(),
+            Some(original.as_slice())
+        );
+        assert_eq!(server.guarded_deletes, 2);
+    }
+    fixture.ok(&["gc", "--local", "--execute"]);
+    fs::remove_file(&replacement).unwrap();
+    fixture.ok(&["sync", "--restore-missing"]);
+    assert_eq!(fs::read(replacement).unwrap(), b"new managed data");
 }
 
 #[test]

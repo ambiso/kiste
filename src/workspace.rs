@@ -311,8 +311,11 @@ impl Workspace {
         quiet: bool,
     ) -> Result<()> {
         ensure!(
-            matches!(self.effective_storage, Storage::Nextcloud { .. }),
-            "remote directory enrollment requires Nextcloud storage"
+            matches!(
+                self.effective_storage,
+                Storage::Nextcloud { .. } | Storage::Webdav { .. }
+            ),
+            "remote directory enrollment requires WebDAV storage"
         );
         let destination = match (into, self.config.roots.as_slice()) {
             (Some(path), _) => path,
@@ -332,7 +335,7 @@ impl Workspace {
         let files = remote.enrollment_files(directory, &|| Ok(()))?;
         ensure!(
             !files.is_empty(),
-            "the Nextcloud enrollment directory has no source files"
+            "the enrollment collection has no source files"
         );
         let mut next = self.desired.clone();
         for path in files.keys() {
@@ -353,7 +356,7 @@ impl Workspace {
                 let source = remote.open_enrollment_file(directory, path, file)?;
                 snapshot_stream(source, file.size, &self.state.directory, &tick)
             })()
-            .with_context(|| format!("read Nextcloud source {path:?}"))?;
+            .with_context(|| format!("read enrollment source {path:?}"))?;
             ensure!(
                 self.desired
                     .get(&target)
@@ -377,7 +380,7 @@ impl Workspace {
         }
         ensure!(
             remote.enrollment_files(directory, &tick)? == files,
-            "Nextcloud source directory changed during enrollment; rerun kiste enroll"
+            "source directory changed during enrollment. Rerun kiste enroll"
         );
         let encoded = lock_bytes(&next, &self.config.roots)?;
         tick()?;

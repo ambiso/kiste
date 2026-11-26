@@ -22,6 +22,8 @@ use url::Url;
 mod credential_file;
 
 const LOGIN_LIMIT: usize = 64 * 1024;
+const NEXTCLOUD_SERVICE: &str = "kiste-nextcloud";
+const WEBDAV_SERVICE: &str = "kiste-webdav";
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Serialize, Deserialize)]
@@ -32,6 +34,50 @@ pub struct Credentials {
     pub app_password: String,
     #[serde(default)]
     pub uid: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BasicCredentials {
+    pub username: String,
+    pub password: String,
+}
+
+impl BasicCredentials {
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let credentials: Self = serde_json::from_slice(bytes)
+            .map_err(|_| anyhow::anyhow!("invalid WebDAV credentials JSON"))?;
+        ensure!(
+            !credentials.username.is_empty()
+                && !credentials.username.contains(':')
+                && !credentials.username.chars().any(char::is_control)
+                && !credentials.password.is_empty(),
+            "invalid WebDAV credentials"
+        );
+        Ok(credentials)
+    }
+
+    pub fn from_stdin() -> Result<Self> {
+        Self::decode(&fsutil::read_limited(io::stdin().lock(), LOGIN_LIMIT)?)
+    }
+
+    pub fn stored(url: &Url) -> Result<Option<Self>> {
+        load_secret(WEBDAV_SERVICE, &webdav_account(url))?
+            .map(|bytes| Self::decode(&bytes))
+            .transpose()
+    }
+
+    pub fn save(&self, url: &Url) -> Result<()> {
+        save_secret(
+            WEBDAV_SERVICE,
+            &webdav_account(url),
+            &serde_json::to_string(self)?,
+        )
+    }
+
+    pub fn logout(url: &Url) -> Result<()> {
+        forget_secret(WEBDAV_SERVICE, &webdav_account(url))
+    }
 }
 
 pub fn client() -> Result<Client> {
@@ -154,8 +200,8 @@ fn account(server: &Url) -> String {
     Hash::bytes(server.as_str().as_bytes()).to_string()
 }
 
-fn entry(account: &str) -> keyring::Result<keyring::Entry> {
-    keyring::Entry::new("kiste-nextcloud", account)
+fn webdav_account(url: &Url) -> String {
+    format!("webdav-{}", account(url))
 }
 
 #[cfg(unix)]
@@ -178,14 +224,19 @@ fn decode_stored(bytes: &[u8], server: &Url, allow_http: bool) -> Result<Credent
 }
 
 pub fn stored(server: &Url, allow_http: bool) -> Result<Option<Credentials>> {
-    let account = account(server);
+    load_secret(NEXTCLOUD_SERVICE, &account(server))?
+        .map(|bytes| decode_stored(&bytes, server, allow_http))
+        .transpose()
+}
+
+fn load_secret(service: &str, account: &str) -> Result<Option<Vec<u8>>> {
     // A fallback file can contain a newer login than an inaccessible vault entry.
     #[cfg(unix)]
-    if let Some(bytes) = credential_file::load(&account)? {
-        return decode_stored(&bytes, server, allow_http).map(Some);
+    if let Some(bytes) = credential_file::load(account)? {
+        return Ok(Some(bytes));
     }
-    match entry(&account).and_then(|entry| entry.get_password()) {
-        Ok(value) => decode_stored(value.as_bytes(), server, allow_http).map(Some),
+    match keyring::Entry::new(service, account).and_then(|entry| entry.get_password()) {
+        Ok(value) => Ok(Some(value.into_bytes())),
         Err(keyring::Error::NoEntry) => Ok(None),
         #[cfg(unix)]
         Err(error) if vault_unavailable(&error) => Ok(None),
@@ -196,21 +247,27 @@ pub fn stored(server: &Url, allow_http: bool) -> Result<Option<Credentials>> {
 }
 
 fn save(creds: &Credentials) -> Result<()> {
-    let account = account(&creds.server);
-    let encoded = serde_json::to_string(creds)?;
+    save_secret(
+        NEXTCLOUD_SERVICE,
+        &account(&creds.server),
+        &serde_json::to_string(creds)?,
+    )
+}
+
+fn save_secret(service: &str, account: &str, encoded: &str) -> Result<()> {
     ensure!(
         encoded.len() <= LOGIN_LIMIT,
         "saved credentials are too large"
     );
-    match entry(&account).and_then(|entry| entry.set_password(&encoded)) {
+    match keyring::Entry::new(service, account).and_then(|entry| entry.set_password(encoded)) {
         Ok(()) => {
             #[cfg(unix)]
-            credential_file::remove(&account)?;
+            credential_file::remove(account)?;
             Ok(())
         }
         #[cfg(unix)]
         Err(error) if vault_unavailable(&error) => {
-            credential_file::save(&account, encoded.as_bytes())
+            credential_file::save(account, encoded.as_bytes())
         }
         Err(_) => bail!(
             "cannot save to the system credential vault; unlock it or use --credentials-stdin"
@@ -219,10 +276,13 @@ fn save(creds: &Credentials) -> Result<()> {
 }
 
 pub fn logout(server: &Url) -> Result<()> {
-    let account = account(server);
+    forget_secret(NEXTCLOUD_SERVICE, &account(server))
+}
+
+fn forget_secret(service: &str, account: &str) -> Result<()> {
     #[cfg(unix)]
-    credential_file::remove(&account)?;
-    match entry(&account).and_then(|entry| entry.delete_credential()) {
+    credential_file::remove(account)?;
+    match keyring::Entry::new(service, account).and_then(|entry| entry.delete_credential()) {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         #[cfg(unix)]
         Err(error) if vault_unavailable(&error) => Ok(()),
@@ -231,14 +291,21 @@ pub fn logout(server: &Url) -> Result<()> {
 }
 
 pub fn trust(path: &Path, storage: &Storage, allow_prompt: bool, explicit: bool) -> Result<()> {
-    let Storage::Nextcloud {
-        server,
-        directory,
-        file_id,
-        ..
-    } = storage
-    else {
-        bail!("store trust is available for Nextcloud storage");
+    let target = match storage {
+        Storage::Nextcloud {
+            server,
+            directory,
+            file_id,
+            ..
+        } => {
+            let folder = match file_id {
+                Some(id) => format!("with file ID {id}"),
+                None => format!("{:?}", directory.as_deref().unwrap_or_default()),
+            };
+            format!("Nextcloud {server} and folder {folder}")
+        }
+        Storage::Webdav { url, .. } => format!("WebDAV collection {url}"),
+        Storage::Local { .. } => bail!("store trust is available for network storage"),
     };
     let identity = storage.identity();
     if fsutil::check_path(path)?.is_some() {
@@ -250,13 +317,9 @@ pub fn trust(path: &Path, storage: &Storage, allow_prompt: bool, explicit: bool)
     if !explicit {
         ensure!(
             allow_prompt && io::stdin().is_terminal() && io::stderr().is_terminal(),
-            "Nextcloud storage has not been trusted; review kiste.ncl and pass --trust-store"
+            "storage has not been trusted. Review kiste.ncl and pass --trust-store"
         );
-        let folder = match file_id {
-            Some(id) => format!("with file ID {id}"),
-            None => format!("{:?}", directory.as_deref().unwrap_or_default()),
-        };
-        eprint!("Trust Nextcloud {server} and folder {folder} for this project? [y/N] ");
+        eprint!("Trust {target} for this project? [y/N] ");
         io::stderr().flush()?;
         let mut answer = String::new();
         io::stdin().read_line(&mut answer)?;

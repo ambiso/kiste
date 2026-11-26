@@ -31,6 +31,8 @@ Enrollment requires permission to read the source and publish to the store. It s
 
 ## Remote garbage collection
 
+`kiste gc --remote` runs on the client and sends WebDAV requests to the configured store. This section applies to both Nextcloud and generic WebDAV. GC considers Kiste objects under `objects/kiste-v1/`. Original files read during enrollment remain outside that sweep.
+
 By default, Kiste retains remote objects indefinitely. Remote GC previews each explicit retention scope and saves a JSON report under the per-workspace state directory. Use `--report PATH` to write a new report to a specific location. `--json` prints the same plan.
 
 ```sh

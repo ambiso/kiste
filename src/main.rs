@@ -52,21 +52,21 @@ struct Cli {
     #[arg(
         long,
         global = true,
-        help = "Allow an HTTP Nextcloud URL on loopback for testing"
+        help = "Allow a loopback HTTP storage URL for testing"
     )]
     allow_local_http: bool,
 
     #[arg(
         long,
         global = true,
-        help = "Approve the configured Nextcloud instance and folder"
+        help = "Approve the configured storage location for this project"
     )]
     trust_store: bool,
 
     #[arg(
         long,
         global = true,
-        help = "Read a Nextcloud app credential JSON object from stdin"
+        help = "Read storage credentials as JSON from stdin"
     )]
     credentials_stdin: bool,
 
@@ -74,7 +74,7 @@ struct Cli {
         long,
         global = true,
         value_name = "SHARE_PATH",
-        help = "Use this account’s Nextcloud share mount path"
+        help = "Override the account-specific share mount path"
     )]
     directory: Option<String>,
 
@@ -86,9 +86,9 @@ struct Cli {
 enum Action {
     /// Create kiste.ncl and an empty kiste.lock.
     Init(Init),
-    /// Open Nextcloud browser sign-in and save an app credential.
+    /// Save credentials for the configured storage.
     Login,
-    /// Forget the Nextcloud app credential on this machine.
+    /// Forget saved credentials for the configured storage.
     Logout,
     /// Print the configured Nextcloud folder's server-assigned file ID.
     FolderId,
@@ -102,11 +102,11 @@ enum Action {
         )]
         allow_stale: bool,
     },
-    /// Record existing Nextcloud files in kiste.lock.
+    /// Record existing files from a WebDAV collection in kiste.lock.
     Enroll {
         #[arg(
             value_name = "REMOTE_SUBDIR",
-            help = "Source path within the configured Nextcloud folder"
+            help = "Source path within the configured collection"
         )]
         source: Option<String>,
         #[arg(
@@ -185,6 +185,15 @@ enum InitBackend {
             help = "Resolve the folder by its Nextcloud file ID"
         )]
         remote_file_id: Option<String>,
+    },
+    /// Use an existing WebDAV collection.
+    Webdav {
+        #[arg(
+            long,
+            value_name = "COLLECTION_URL",
+            help = "Full HTTPS URL of the WebDAV collection"
+        )]
+        url: String,
     },
     /// Use an existing filesystem directory separate from the project.
     Local {
@@ -265,6 +274,9 @@ fn init(cwd: &Path, cli: &Cli, options: &Init) -> Result<()> {
             }
             fields
         }
+        InitBackend::Webdav { url } => {
+            format!("    type = 'webdav,\n    url = {},\n", nickel_string(url))
+        }
     };
     let roots = options
         .root
@@ -293,9 +305,12 @@ fn init(cwd: &Path, cli: &Cli, options: &Init) -> Result<()> {
         for path in config.roots {
             println!("  /{}/", path.replace('[', "\\[").replace(']', "\\]"));
         }
-        if matches!(config.storage, Storage::Nextcloud { .. }) {
-            println!("Create or share the configured Nextcloud folder before publishing assets.");
-            println!("Run kiste enroll to record any files already in that folder.");
+        if matches!(
+            config.storage,
+            Storage::Nextcloud { .. } | Storage::Webdav { .. }
+        ) {
+            println!("Make the configured collection available before publishing assets.");
+            println!("Run kiste enroll to record any files already in that collection.");
         }
     }
     Ok(())
@@ -313,20 +328,32 @@ fn remote<'a>(
         "required content is unavailable in the verified cache or the command requires storage access; retry without --offline"
     );
     if cell.get().is_none() {
+        if !matches!(effective, Storage::Local { .. }) {
+            auth::trust(
+                trust_path,
+                effective,
+                !cli.non_interactive && !cli.credentials_stdin,
+                cli.trust_store,
+            )?;
+        }
         let store: Box<dyn Store> = match effective {
             Storage::Local { directory, .. } => Box::new(Local::new(directory, project)?),
+            Storage::Webdav { url, .. } => {
+                let credentials = if cli.credentials_stdin {
+                    Some(auth::BasicCredentials::from_stdin()?)
+                } else {
+                    auth::BasicCredentials::stored(url)?
+                };
+                let store = Dav::webdav(auth::client()?, url.clone(), credentials);
+                store.check_collection()?;
+                Box::new(store)
+            }
             Storage::Nextcloud {
                 server,
                 directory,
                 file_id,
                 ..
             } => {
-                auth::trust(
-                    trust_path,
-                    effective,
-                    !cli.non_interactive && !cli.credentials_stdin,
-                    cli.trust_store,
-                )?;
                 let client = auth::client()?;
                 let credentials = if cli.credentials_stdin {
                     auth::Credentials::from_stdin(server, cli.allow_local_http, &client)?
@@ -341,7 +368,7 @@ fn remote<'a>(
                         ),
                     }
                 };
-                Box::new(Dav::new(
+                Box::new(Dav::nextcloud(
                     client,
                     credentials,
                     directory.as_deref(),
@@ -394,33 +421,50 @@ fn run(cli: Cli) -> Result<()> {
     match &cli.command {
         Action::Init(_) => unreachable!("handled init before loading the workspace"),
         Action::Login => {
-            ensure!(
-                !cli.offline && !cli.non_interactive && !cli.credentials_stdin,
-                "browser login requires an interactive online session"
-            );
-            let Storage::Nextcloud { server, .. } = &effective else {
-                bail!("login is available for Nextcloud storage")
-            };
-            auth::trust(&trust_path, &effective, true, cli.trust_store)?;
-            auth::login(server, cli.allow_local_http, &auth::client()?)?;
+            ensure!(!cli.offline, "login requires storage access");
+            match &effective {
+                Storage::Nextcloud { server, .. } => {
+                    ensure!(
+                        !cli.non_interactive && !cli.credentials_stdin,
+                        "Nextcloud browser login requires an interactive session"
+                    );
+                    auth::trust(&trust_path, &effective, true, cli.trust_store)?;
+                    auth::login(server, cli.allow_local_http, &auth::client()?)?;
+                }
+                Storage::Webdav { url, .. } => {
+                    ensure!(
+                        cli.credentials_stdin,
+                        "run kiste login --credentials-stdin with a JSON object containing username and password"
+                    );
+                    auth::trust(&trust_path, &effective, false, cli.trust_store)?;
+                    let credentials = auth::BasicCredentials::from_stdin()?;
+                    Dav::webdav(auth::client()?, url.clone(), Some(credentials.clone()))
+                        .check_collection()?;
+                    credentials.save(url)?;
+                }
+                Storage::Local { .. } => bail!("login is available for network storage"),
+            }
             if !cli.quiet {
-                println!("Saved the Nextcloud app credential.");
+                println!("Saved the storage credential.");
             }
             Ok(())
         }
         Action::Logout => {
-            let Storage::Nextcloud { server, .. } = &effective else {
-                bail!("logout is available for Nextcloud storage")
-            };
-            auth::logout(server)?;
+            match &effective {
+                Storage::Nextcloud { server, .. } => auth::logout(server)?,
+                Storage::Webdav { url, .. } => auth::BasicCredentials::logout(url)?,
+                Storage::Local { .. } => bail!("logout is available for network storage"),
+            }
             if !cli.quiet {
-                println!(
-                    "Forgot the local credential. Revoke the app password on Nextcloud to invalidate it there."
-                );
+                println!("Forgot the local storage credential.");
             }
             Ok(())
         }
         Action::FolderId => {
+            ensure!(
+                matches!(effective, Storage::Nextcloud { .. }),
+                "folder IDs are available for Nextcloud storage"
+            );
             println!("{}", remote()?.folder_id()?);
             Ok(())
         }

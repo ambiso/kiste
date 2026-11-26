@@ -2,9 +2,9 @@
 
 # Kiste
 
-Kiste stores large project assets in a shared Nextcloud folder. Track `kiste.ncl` and `kiste.lock` in Git or Jujutsu and ignore the managed directories. Each revision of the lockfile identifies the exact assets for that revision.
+Kiste stores large project assets in Nextcloud, a WebDAV collection, or a separate filesystem directory. Track `kiste.ncl` and `kiste.lock` in Git or Jujutsu and ignore the managed directories. Each revision of the lockfile identifies the exact assets for that revision.
 
-`kiste add` publishes immutable FastCDC chunks and a file descriptor before updating the lockfile. SHA-256 addresses the original bytes. Kiste uses zstd by default and stores a chunk raw when compression would increase its size. `kiste sync` restores verified files from the local cache or Nextcloud and preserves edits you have yet to record.
+`kiste add` publishes immutable FastCDC chunks and a file descriptor before updating the lockfile. SHA-256 addresses the original bytes. Kiste uses zstd by default and stores a chunk raw when compression would increase its size. `kiste sync` restores verified files from the local cache or configured storage and preserves edits you have yet to record.
 
 ## Start a project
 
@@ -22,6 +22,8 @@ Use `kiste folder-id` to look up the Nextcloud folder’s ID and store it as `st
 Add the suggested managed root patterns to `.gitignore`. The first network operation asks you to trust the configured Nextcloud instance and folder, then opens browser login if it needs a credential. Commit `kiste.ncl`, `kiste.lock`, and the ignore patterns. Have your build or launcher run `kiste sync` first and stop if sync fails.
 
 If the configured Nextcloud folder already contains the originals, initialize the project and then run `kiste enroll` followed by `kiste sync`. Enrollment preserves the folder layout and records it in `kiste.lock`. The originals stay in Nextcloud. [Enrollment options](docs/nextcloud.md#enroll-existing-nextcloud-files)
+
+For a generic WebDAV server, create a collection and run `kiste init webdav --url https://dav.example.org/project-assets`. On an authenticated server, feed a JSON object with `username` and `password` fields to `kiste login --trust-store --credentials-stdin` to save an HTTP Basic credential. Add `--credentials-stdin` to a single command to use it for that invocation. Public collections can use anonymous access. Both WebDAV backends support enrollment and client-run storage GC. [GC retention and locking](docs/nextcloud.md#remote-garbage-collection)
 
 Run commands from the project root or a subdirectory. Kiste searches upward for `kiste.ncl`. Use `--project PATH` to select a project explicitly. File arguments resolve from the current directory when it is inside that project, and from the project root otherwise.
 

@@ -40,6 +40,10 @@ pub enum Storage {
         file_id: Option<String>,
         id: Option<String>,
     },
+    Webdav {
+        url: Url,
+        id: Option<String>,
+    },
     Local {
         directory: PathBuf,
         id: Option<String>,
@@ -64,6 +68,9 @@ impl Storage {
                     ),
                 }
             }
+            Self::Webdav { url, id } => {
+                format!("webdav\0{url}\0{}", id.as_deref().unwrap_or_default())
+            }
             Self::Local { directory, id } => format!(
                 "local\0{}\0{}",
                 directory.display(),
@@ -79,7 +86,7 @@ impl Storage {
                 *directory = Some(value.to_owned());
                 Ok(())
             }
-            Self::Local { .. } => bail!("--directory is available for Nextcloud share mounts"),
+            _ => bail!("--directory is available for Nextcloud share mounts"),
         }
     }
 
@@ -179,7 +186,7 @@ pub fn normalize_server(url: &mut Url, allow_http: bool) -> Result<()> {
     let localhost = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     ensure!(
         url.scheme() == "https" || (allow_http && url.scheme() == "http" && localhost),
-        "Nextcloud requires HTTPS; --allow-local-http permits loopback testing"
+        "network storage requires HTTPS. --allow-local-http permits loopback testing"
     );
     ensure!(
         url.host().is_some()
@@ -300,6 +307,10 @@ impl Config {
                 if let Some(file_id) = file_id {
                     ensure!(valid_file_id(file_id), "invalid Nextcloud file_id");
                 }
+                id
+            }
+            Storage::Webdav { url, id } => {
+                normalize_server(url, allow_http)?;
                 id
             }
             Storage::Local { directory, id } => {

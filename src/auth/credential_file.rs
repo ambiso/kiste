@@ -12,7 +12,7 @@ use super::LOGIN_LIMIT;
 
 fn directory() -> Result<PathBuf> {
     Ok(ProjectDirs::from("", "", "kiste")
-        .context("no per-user data directory for Nextcloud credentials")?
+        .context("no per-user data directory for storage credentials")?
         .data_local_dir()
         .join("credentials"))
 }
@@ -67,7 +67,7 @@ pub(super) fn save(account: &str, bytes: &[u8]) -> Result<()> {
         path.display()
     );
     fsutil::atomic_write(&path, bytes, true)
-        .with_context(|| format!("save Nextcloud credentials in {}", path.display()))
+        .with_context(|| format!("save storage credentials in {}", path.display()))
 }
 
 pub(super) fn remove(account: &str) -> Result<()> {
