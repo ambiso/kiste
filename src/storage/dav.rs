@@ -18,7 +18,6 @@ use reqwest::{
 };
 use roxmltree::{Document, Node};
 use std::{
-    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     io::Read,
     sync::Mutex,
@@ -58,8 +57,13 @@ struct DavLease<'a> {
     dav: &'a Dav,
     url: Url,
     token: String,
-    expires: Cell<Instant>,
-    released: Cell<bool>,
+    state: Mutex<LeaseState>,
+}
+
+struct LeaseState {
+    expires: Instant,
+    released: bool,
+    failed: bool,
 }
 
 #[derive(Debug)]
@@ -323,12 +327,11 @@ impl Dav {
     fn mkcol(&self, parts: &[String]) -> Result<()> {
         for n in 1..=parts.len() {
             let url = url_path(&self.base, &parts[..n]);
-            if self
+            let mut collections = self
                 .collections
                 .lock()
-                .expect("collection cache lock poisoned")
-                .contains(url.as_str())
-            {
+                .expect("collection cache lock poisoned");
+            if collections.contains(url.as_str()) {
                 continue;
             }
             let response = Self::send(self.request("MKCOL", &url), "create object collection")?;
@@ -343,10 +346,7 @@ impl Dav {
                 }
                 status => return Err(Self::failure("create object collection", status)),
             }
-            self.collections
-                .lock()
-                .expect("collection cache lock poisoned")
-                .insert(url.to_string());
+            collections.insert(url.to_string());
         }
         Ok(())
     }
@@ -420,8 +420,11 @@ impl Dav {
             dav: self,
             url: url.clone(),
             token,
-            expires: Cell::new(start + Duration::from_secs(90)),
-            released: Cell::new(false),
+            state: Mutex::new(LeaseState {
+                expires: start + Duration::from_secs(90),
+                released: false,
+                failed: false,
+            }),
         });
         if probe {
             // Some DAV servers advertise LOCK and return success without enforcing exclusion.
@@ -442,8 +445,9 @@ impl Dav {
                 status => return Err(Self::failure("check WebDAV lock exclusion", status)),
             }
         }
-        let lease = lease.context("WebDAV LOCK returned no valid token")?;
-        lease.update_expiry(res, start)?;
+        let mut lease = lease.context("WebDAV LOCK returned no valid token")?;
+        let expiry = lease.expiry(res, start)?;
+        lease.state.get_mut().expect("lease lock poisoned").expires = expiry;
         lease.check()?;
         Ok(Some(lease))
     }
@@ -567,7 +571,7 @@ impl Dav {
         let check = Self::send(delete(&invalid), "test WebDAV deletion fencing")?;
         match check.status() {
             StatusCode::OK | StatusCode::NO_CONTENT => {
-                probe.released.set(true);
+                probe.forget();
                 return Ok(false);
             }
             StatusCode::PRECONDITION_FAILED | StatusCode::LOCKED => {}
@@ -577,7 +581,7 @@ impl Dav {
         probe.check()?;
         let cleanup = Self::send(delete(guard_token), "remove DAV fencing probe")?;
         match cleanup.status() {
-            StatusCode::OK | StatusCode::NO_CONTENT => probe.released.set(true),
+            StatusCode::OK | StatusCode::NO_CONTENT => probe.forget(),
             StatusCode::PRECONDITION_FAILED | StatusCode::LOCKED => {
                 return Err(Interrupted(
                     "WebDAV rejected valid fencing probe conditions; reacquire the store lock"
@@ -663,7 +667,11 @@ impl Dav {
 }
 
 impl DavLease<'_> {
-    fn update_expiry(&self, response: Response, started: Instant) -> Result<()> {
+    fn forget(&self) {
+        self.state.lock().expect("lease lock poisoned").released = true;
+    }
+
+    fn expiry(&self, response: Response, started: Instant) -> Result<Instant> {
         let response_token = response
             .headers()
             .get("Lock-Token")
@@ -702,21 +710,18 @@ impl DavLease<'_> {
             duration > LEASE_MARGIN,
             "WebDAV lock timeout is too short for a bounded request"
         );
-        self.expires.set(started + duration);
-        Ok(())
+        Ok(started + duration)
     }
-}
 
-impl Lease for DavLease<'_> {
-    fn check(&self) -> Result<()> {
+    fn refresh(&self, state: &mut LeaseState) -> Result<()> {
         let now = Instant::now();
-        if self.released.get() || now >= self.expires.get() {
+        if state.released || now >= state.expires {
             return Err(Interrupted(
-                "WebDAV lease expired; reacquire and rebuild the GC plan".into(),
+                "WebDAV lease expired; rerun the operation to acquire a fresh lease".into(),
             )
             .into());
         }
-        if self.expires.get() - now <= LEASE_MARGIN + HTTP_TIMEOUT {
+        if state.expires - now <= LEASE_MARGIN + HTTP_TIMEOUT {
             let req = self
                 .dav
                 .request("LOCK", &self.url)
@@ -724,7 +729,7 @@ impl Lease for DavLease<'_> {
                 .header("Timeout", LEASE_REQUEST);
             let response = Dav::send(req, "refresh WebDAV lock")?;
             match response.status().as_u16() {
-                200 => self.update_expiry(response, now)?,
+                200 => state.expires = self.expiry(response, now)?,
                 404 | 412 | 423 => {
                     return Err(Interrupted("WebDAV lease was lost during renewal".into()).into());
                 }
@@ -735,7 +740,7 @@ impl Lease for DavLease<'_> {
                     ));
                 }
             }
-            if self.expires.get().saturating_duration_since(Instant::now()) <= LEASE_MARGIN {
+            if state.expires.saturating_duration_since(Instant::now()) <= LEASE_MARGIN {
                 return Err(Interrupted(
                     "WebDAV lease renewal did not leave enough time for the next request".into(),
                 )
@@ -744,13 +749,29 @@ impl Lease for DavLease<'_> {
         }
         Ok(())
     }
+}
+
+impl Lease for DavLease<'_> {
+    fn check(&self) -> Result<()> {
+        let mut state = self.state.lock().expect("lease lock poisoned");
+        if state.failed {
+            return Err(Interrupted("previous WebDAV lease check failed".into()).into());
+        }
+        let result = self.refresh(&mut state);
+        state.failed = result.is_err();
+        result
+    }
 
     fn condition(&self) -> Option<(&Url, &str)> {
         Some((&self.url, &self.token))
     }
 
     fn release(&self) -> Result<()> {
-        if !self.released.replace(true) && Instant::now() < self.expires.get() {
+        let mut state = self.state.lock().expect("lease lock poisoned");
+        let unlock = !state.released && Instant::now() < state.expires;
+        state.released = true;
+        drop(state);
+        if unlock {
             self.dav.unlock(&self.url, &self.token)?;
         }
         Ok(())
@@ -759,9 +780,7 @@ impl Lease for DavLease<'_> {
 
 impl Drop for DavLease<'_> {
     fn drop(&mut self) {
-        if !self.released.replace(true) && Instant::now() < self.expires.get() {
-            let _ = self.dav.unlock(&self.url, &self.token);
-        }
+        let _ = self.release();
     }
 }
 
@@ -1119,7 +1138,7 @@ impl Store for Dav {
             StatusCode::NO_CONTENT | StatusCode::OK => {
                 if let Some(lock) = object_lease {
                     // The resource and its lock are removed by a successful DELETE.
-                    lock.released.set(true);
+                    lock.forget();
                 }
                 Ok(())
             }

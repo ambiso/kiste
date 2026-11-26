@@ -380,8 +380,12 @@ pub fn upload(
     store: &dyn Store,
     cache: &Cache,
     lease: Option<&dyn Lease>,
+    check_active: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
-    let tick = || lease.map_or(Ok(()), Lease::check);
+    let tick = || {
+        check_active()?;
+        lease.map_or(Ok(()), Lease::check)
+    };
     tick()?;
     let key = object(Kind::File, hash);
     if let Some(existing) = store.get(key)? {

@@ -61,7 +61,7 @@ pub struct EnrollmentFile {
     pub etag: String,
 }
 
-pub trait Lease {
+pub trait Lease: Sync {
     fn check(&self) -> Result<()>;
 
     fn condition(&self) -> Option<(&url::Url, &str)> {

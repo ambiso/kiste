@@ -156,7 +156,7 @@ enum Action {
 
 #[derive(Args)]
 struct DownloadOptions {
-    #[arg(short = 'j', long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=16), help = "Maximum number of concurrent downloads")]
+    #[arg(short = 'j', long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=16), help = "Maximum number of concurrent transfers")]
     jobs: u8,
 }
 

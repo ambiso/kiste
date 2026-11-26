@@ -98,6 +98,22 @@ impl Transfers {
         transfer
     }
 
+    pub fn publishing<T>(&self, name: &str, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !self.show_bars {
+            return operation();
+        }
+        let row = ProgressBar::hidden()
+            .with_style(style("{spinner:.cyan} Saving to store {msg:45!} {elapsed}"))
+            .with_message(name.to_owned());
+        DISPLAY.insert_before(&self.total, row.clone());
+        row.enable_steady_tick(Duration::from_millis(125));
+        let result = operation();
+        row.disable_steady_tick();
+        row.finish_and_clear();
+        DISPLAY.remove(&row);
+        result
+    }
+
     pub fn summarize(&self, unit: &str) {
         self.total.finish_and_clear();
         if !self.quiet {
@@ -221,7 +237,7 @@ impl Drop for Download<'_> {
     }
 }
 
-/// Only the caller checks or renews the publication lease and consumes results.
+/// The caller can check the lease while waiting for a worker to produce a result.
 pub fn parallel<T: Send, R: Send>(
     jobs: u8,
     items: impl ExactSizeIterator<Item = T> + Send,

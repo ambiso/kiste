@@ -16,7 +16,7 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
-    sync::atomic::Ordering,
+    sync::{Arc, Mutex, atomic::Ordering},
 };
 
 pub struct Workspace {
@@ -282,6 +282,7 @@ impl Workspace {
                     remote,
                     &self.state.cache,
                     lease.as_deref(),
+                    &|| Ok(()),
                 )?;
             }
             if !quiet {
@@ -351,7 +352,6 @@ impl Workspace {
         let lease = remote.lock()?;
         remote.begin_publish(lease.as_deref())?;
         let tick = || lease.as_deref().map_or(Ok(()), Lease::check);
-        let mut published = BTreeSet::new();
         let total = files.values().try_fold(0u64, |total, file| {
             total
                 .checked_add(file.size)
@@ -359,45 +359,66 @@ impl Workspace {
         })?;
         let transfers = Transfers::new(total, quiet);
         let workdir = &self.state.directory;
+        let desired = &self.desired;
+        let cache = &self.state.cache;
+        let policy = (&self.config.chunking, self.config.compression);
+        let lease_ref = lease.as_deref();
+        // Identical files share a descriptor, so only one worker needs to publish it.
+        let published = Mutex::new(BTreeMap::<Hash, Arc<Mutex<bool>>>::new());
         downloads::parallel(
             jobs,
             files.iter(),
             |(path, file), cancelled| {
+                let check_active = || {
+                    ensure!(!cancelled.load(Ordering::Relaxed), "enrollment cancelled");
+                    Ok(())
+                };
                 let span = tracing::debug_span!("source_download", %path);
-                let _guard = span.enter();
+                let downloading = span.enter();
                 let transfer = transfers.start(path.clone(), file.size, Some(file.size));
                 let (hash, snapshot) = (|| {
                     let source = remote.open_enrollment_file(directory, path, file)?;
-                    snapshot_stream(transfer.reader(source), file.size, workdir, &|| {
-                        ensure!(
-                            !cancelled.load(Ordering::Relaxed),
-                            "enrollment download cancelled"
-                        );
-                        Ok(())
-                    })
+                    snapshot_stream(transfer.reader(source), file.size, workdir, &check_active)
                 })()
                 .with_context(|| format!("read enrollment source {path:?}"))?;
                 transfer.finish();
-                Ok((path, hash, snapshot))
-            },
-            |(path, hash, snapshot)| {
+                drop(downloading);
                 let target = format!("{destination}/{path}");
                 ensure!(
-                    self.desired
-                        .get(&target)
-                        .is_none_or(|locked| *locked == hash),
+                    desired.get(&target).is_none_or(|locked| *locked == hash),
                     "destination {target:?} is already recorded with different content; choose a different --into directory"
                 );
-                if published.insert(hash) {
-                    upload(
-                        snapshot,
-                        hash,
-                        (&self.config.chunking, self.config.compression),
-                        remote,
-                        &self.state.cache,
-                        lease.as_deref(),
-                    )?;
-                }
+                let span = tracing::debug_span!("source_publish", %path, %hash);
+                let _publishing = span.enter();
+                tracing::debug!("publishing source");
+                transfers
+                    .publishing(path, || {
+                        let entry = published
+                            .lock()
+                            .expect("enrollment publication map lock poisoned")
+                            .entry(hash)
+                            .or_default()
+                            .clone();
+                        let mut done = entry.lock().expect("enrollment publication lock poisoned");
+                        if !*done {
+                            upload(
+                                snapshot,
+                                hash,
+                                policy,
+                                remote,
+                                cache,
+                                lease_ref,
+                                &check_active,
+                            )?;
+                            *done = true;
+                        }
+                        Ok(())
+                    })
+                    .with_context(|| format!("publish enrollment source {path:?}"))?;
+                tracing::debug!("source published");
+                Ok((target, hash))
+            },
+            |(target, hash)| {
                 next.insert(target, hash);
                 Ok(())
             },

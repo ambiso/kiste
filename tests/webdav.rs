@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const ROOT: &str = "/remote.php/dav/files/owner/Shared%20assets";
@@ -43,6 +43,8 @@ struct ServerState {
     corrupt_listing: bool,
     reject_chunk_get: bool,
     truncate_get: Option<String>,
+    hold_first_staged_put: bool,
+    overlapping_staged_puts: bool,
     rewrite_after_get: Option<(String, Vec<u8>)>,
     expired_request: Option<(PathBuf, Vec<u8>)>,
     intervening_add: bool,
@@ -70,6 +72,24 @@ type Response = (u16, Vec<(&'static str, String)>, Vec<u8>);
 
 fn status(code: u16) -> Response {
     (code, Vec::new(), Vec::new())
+}
+
+fn send_response(mut stream: TcpStream, (code, headers, body): Response, truncate: bool) {
+    let mut response = format!(
+        "HTTP/1.1 {code} Mock\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        response.push_str(&format!("{name}: {value}\r\n"));
+    }
+    response.push_str("\r\n");
+    let _ = stream.write_all(response.as_bytes());
+    let body = if truncate {
+        &body[..body.len() / 2]
+    } else {
+        &body
+    };
+    let _ = stream.write_all(body);
 }
 
 fn request(socket: &mut TcpStream) -> Request {
@@ -377,6 +397,8 @@ impl Server {
             corrupt_listing: false,
             reject_chunk_get: false,
             truncate_get: None,
+            hold_first_staged_put: false,
+            overlapping_staged_puts: false,
             rewrite_after_get: None,
             expired_request: None,
             intervening_add: false,
@@ -391,7 +413,15 @@ impl Server {
         let server_state = state.clone();
         let server_stop = stop.clone();
         let thread = thread::spawn(move || {
+            let mut pending: Option<(TcpStream, Response, Instant)> = None;
             while !server_stop.load(Ordering::Relaxed) {
+                if pending
+                    .as_ref()
+                    .is_some_and(|(_, _, since)| since.elapsed() > Duration::from_secs(3))
+                {
+                    let (stream, response, _) = pending.take().unwrap();
+                    send_response(stream, response, false);
+                }
                 let mut stream = match listener.accept() {
                     Ok((stream, _)) => stream,
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -410,24 +440,23 @@ impl Server {
                 if truncate {
                     state.truncate_get = None;
                 }
+                let staged_put =
+                    request.method == "PUT" && request.path.contains("/objects/kiste-v1/tmp/");
+                let hold = staged_put && std::mem::take(&mut state.hold_first_staged_put);
                 let response = state.respond(request);
+                let overlap = staged_put && pending.is_some();
+                state.overlapping_staged_puts |= overlap;
                 drop(state);
-                if let Some((status, headers, body)) = response {
-                    let mut response = format!(
-                        "HTTP/1.1 {status} Mock\r\nContent-Length: {}\r\nConnection: close\r\n",
-                        body.len()
-                    );
-                    for (name, value) in headers {
-                        response.push_str(&format!("{name}: {value}\r\n"));
-                    }
-                    response.push_str("\r\n");
-                    let _ = stream.write_all(response.as_bytes());
-                    let body = if truncate {
-                        &body[..body.len() / 2]
+                if overlap {
+                    let (stream, response, _) = pending.take().unwrap();
+                    send_response(stream, response, false);
+                }
+                if let Some(response) = response {
+                    if hold {
+                        pending = Some((stream, response, Instant::now()));
                     } else {
-                        &body
-                    };
-                    let _ = stream.write_all(body);
+                        send_response(stream, response, truncate);
+                    }
                 }
             }
         });
@@ -997,6 +1026,45 @@ fn enrollment_can_be_rerun_after_a_disconnected_download() {
         let name = path.rsplit('/').next().unwrap();
         assert_eq!(
             fs::read(fixture.root.join("assets").join(name)).unwrap(),
+            bytes
+        );
+    }
+}
+
+#[test]
+fn enrollment_saves_independent_files_in_parallel_under_the_store_lock() {
+    let fixture = Fixture::new(Locking::Real);
+    let originals: [(&str, &[u8]); 3] = [
+        ("a.zip", b"first archive"),
+        ("b.zip", b"another archive"),
+        ("c.zip", b"first archive"),
+    ];
+    {
+        let mut server = fixture.server.state.lock().unwrap();
+        for (path, bytes) in originals {
+            server.insert(&format!("{ROOT}/{path}"), Some(bytes.to_vec()));
+        }
+        server.hold_first_staged_put = true;
+    }
+
+    fixture.ok(&["enroll", "--jobs", "2"]);
+    {
+        let server = fixture.server.state.lock().unwrap();
+        assert!(server.overlapping_staged_puts);
+        assert!(server.refresh_count > 0);
+        assert!(server.nodes.values().all(|node| node.token.is_none()));
+        for (path, bytes) in originals {
+            assert_eq!(
+                server.nodes[&format!("{ROOT}/{path}")].data.as_deref(),
+                Some(bytes)
+            );
+        }
+    }
+    fixture.ok(&["gc", "--local", "--execute"]);
+    fixture.ok(&["sync"]);
+    for (path, bytes) in originals {
+        assert_eq!(
+            fs::read(fixture.root.join("assets").join(path)).unwrap(),
             bytes
         );
     }
