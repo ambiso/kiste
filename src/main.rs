@@ -518,14 +518,7 @@ fn run(cli: Cli) -> Result<()> {
         } => workspace.sync(&remote, *restore_missing, downloads.jobs, cli.quiet),
         Action::Unprotect { paths } => workspace.unprotect(paths, &cwd, cli.quiet),
         Action::Status { json } => workspace.status(*json, cli.quiet),
-        Action::Du => du::print(
-            &workspace,
-            if cli.offline || workspace.desired.is_empty() {
-                None
-            } else {
-                Some(remote()?)
-            },
-        ),
+        Action::Du => du::print(&workspace, (!cli.offline).then_some(&remote)),
         Action::Verify { remote: true, .. } => workspace.verify(Some(remote()?), false, cli.quiet),
         Action::Verify { clean, .. } => workspace.verify(None, *clean, cli.quiet),
         Action::Gc(options) if options.local => gc::local(&workspace, options.execute, cli.quiet),

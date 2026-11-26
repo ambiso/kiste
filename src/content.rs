@@ -77,6 +77,10 @@ impl Cache {
         self.objects.join("pending").join(hash.to_string())
     }
 
+    pub fn is_pending(&self, hash: Hash) -> Result<bool> {
+        Ok(fsutil::check_path(&self.pending_path(hash))?.is_some())
+    }
+
     pub fn protect(&self, hash: Hash) -> Result<()> {
         Self::install(&self.pending_path(hash), b"")
     }

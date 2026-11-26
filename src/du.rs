@@ -6,7 +6,15 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, btree_map::Entry};
 
-pub fn print(workspace: &Workspace, store: Option<&dyn Store>) -> Result<()> {
+struct ChunkUsage {
+    raw: usize,
+    in_store: bool,
+}
+
+pub fn print<'a>(
+    workspace: &Workspace,
+    remote: Option<&dyn Fn() -> Result<&'a dyn Store>>,
+) -> Result<()> {
     let cache = &workspace.state.cache;
     let mut files = BTreeMap::<Hash, usize>::new();
     for &hash in workspace.desired.values() {
@@ -16,6 +24,10 @@ pub fn print(workspace: &Workspace, store: Option<&dyn Store>) -> Result<()> {
     let mut referenced = 0u128;
     let mut chunks = BTreeMap::new();
     for (hash, file_count) in files {
+        let store = match remote {
+            Some(connect) if !cache.is_pending(hash)? => Some(connect()?),
+            _ => None,
+        };
         let key = Object {
             kind: Kind::File,
             hash,
@@ -36,28 +48,41 @@ pub fn print(workspace: &Workspace, store: Option<&dyn Store>) -> Result<()> {
         for chunk in descriptor.chunks {
             match chunks.entry(chunk.sha256) {
                 Entry::Vacant(entry) => {
-                    entry.insert(chunk.size);
+                    entry.insert(ChunkUsage {
+                        raw: chunk.size,
+                        in_store: store.is_some(),
+                    });
                 }
-                Entry::Occupied(entry) => ensure!(
-                    *entry.get() == chunk.size,
-                    "conflicting raw sizes for chunk {}",
-                    chunk.sha256
-                ),
+                Entry::Occupied(mut entry) => {
+                    let usage = entry.get_mut();
+                    ensure!(
+                        usage.raw == chunk.size,
+                        "conflicting raw sizes for chunk {}",
+                        chunk.sha256
+                    );
+                    usage.in_store |= store.is_some();
+                }
             }
         }
     }
 
-    let sizes = store
-        .map(|store| store.chunk_sizes(&chunks.keys().copied().collect::<Vec<_>>()))
-        .transpose()?;
+    let stored_hashes: Vec<_> = chunks
+        .iter()
+        .filter_map(|(&hash, usage)| usage.in_store.then_some(hash))
+        .collect();
+    let sizes = match remote {
+        Some(connect) if !stored_hashes.is_empty() => connect()?.chunk_sizes(&stored_hashes)?,
+        _ => BTreeMap::new(),
+    };
     let mut raw = 0u128;
     let mut stored = 0u128;
-    for (hash, size) in chunks {
-        let length = match &sizes {
-            Some(sizes) => *sizes
+    for (hash, usage) in chunks {
+        let length = if usage.in_store {
+            *sizes
                 .get(&hash)
-                .with_context(|| format!("missing stored chunk {hash}"))?,
-            None => cache
+                .with_context(|| format!("missing stored chunk {hash}"))?
+        } else {
+            cache
                 .size(Object {
                     kind: Kind::Chunk,
                     hash,
@@ -66,13 +91,13 @@ pub fn print(workspace: &Workspace, store: Option<&dyn Store>) -> Result<()> {
                     format!(
                         "chunk {hash} is not cached. Try without --offline or run kiste sync first"
                     )
-                })?,
+                })?
         };
         ensure!(
-            (2..=size as u64 + 1).contains(&length),
+            (2..=usage.raw as u64 + 1).contains(&length),
             "unexpected stored size for chunk {hash}"
         );
-        raw += size as u128;
+        raw += usage.raw as u128;
         stored += u128::from(length);
     }
 

@@ -920,6 +920,21 @@ fn generic_webdav_enrolls_publishes_and_collects_only_managed_objects() {
 }
 
 #[test]
+fn du_reports_unpublished_files_without_credentials() {
+    let fixture = Fixture::new(Locking::Real);
+    fs::write(fixture.root.join("assets/map"), b"unpublished").unwrap();
+    fixture.ok(&["add", "assets/map"]);
+    let output = fixture.command().arg("du").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, fixture.ok(&["du", "--offline"]).stdout);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Referenced files           11 B"));
+}
+
+#[test]
 fn add_is_local_and_push_uses_locked_bytes_after_cache_pruning() {
     let fixture = Fixture::new(Locking::Real);
     let published = fixture.root.join("assets/published");
@@ -954,6 +969,11 @@ fn add_is_local_and_push_uses_locked_bytes_after_cache_pruning() {
     assert!(
         !report.status.success(),
         "the published file should be pruned"
+    );
+    let report = String::from_utf8(fixture.ok(&["du"]).stdout).unwrap();
+    assert_eq!(
+        report,
+        "Referenced files           29 B\nUnique raw chunks          29 B (0.0%)\nStored chunks              31 B (+6.9%)\n"
     );
     fixture.ok(&["push"]);
     assert_eq!(fs::read(fixture.root.join("kiste.lock")).unwrap(), pinned);
