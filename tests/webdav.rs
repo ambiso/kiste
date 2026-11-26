@@ -45,6 +45,8 @@ struct ServerState {
     truncate_get: Option<(String, usize)>,
     hold_first_staged_put: bool,
     overlapping_staged_puts: bool,
+    reject_move_once: bool,
+    locked_move_source: Option<String>,
     rewrite_after_get: Option<(String, Vec<u8>)>,
     expired_request: Option<(PathBuf, Vec<u8>)>,
     intervening_add: bool,
@@ -279,6 +281,13 @@ impl ServerState {
                     let guard = &self.nodes[&format!("{root}/objects/kiste-v1/{GUARD}")];
                     assert!(get("if").contains(guard.token.as_ref().unwrap()));
                 }
+                if std::mem::take(&mut self.reject_move_once) {
+                    self.locked_move_source = Some(target.clone());
+                    return Some(status(423));
+                }
+                if let Some(source) = self.locked_move_source.take() {
+                    assert_eq!(target, &source, "reuse the verified staging resource");
+                }
                 let destination = url::Url::parse(get("destination")).unwrap();
                 if self.nodes.contains_key(destination.path()) {
                     status(412)
@@ -399,6 +408,8 @@ impl Server {
             truncate_get: None,
             hold_first_staged_put: false,
             overlapping_staged_puts: false,
+            reject_move_once: false,
+            locked_move_source: None,
             rewrite_after_get: None,
             expired_request: None,
             intervening_add: false,
@@ -932,6 +943,27 @@ fn du_reports_unpublished_files_without_credentials() {
     );
     assert_eq!(output.stdout, fixture.ok(&["du", "--offline"]).stdout);
     assert!(String::from_utf8_lossy(&output.stdout).contains("Referenced files           11 B"));
+}
+
+#[test]
+fn push_retries_a_locked_move_using_the_same_staging_object() {
+    let fixture = Fixture::new(Locking::Real);
+    let path = fixture.root.join("assets/map");
+    fs::write(&path, b"original data").unwrap();
+    fixture.ok(&["add", "assets/map"]);
+    fixture.server.state.lock().unwrap().reject_move_once = true;
+    fixture.ok(&["push"]);
+    let server = fixture.server.state.lock().unwrap();
+    assert!(!server.reject_move_once);
+    assert!(server.locked_move_source.is_none());
+    assert!(
+        server
+            .nodes
+            .iter()
+            .all(|(path, node)| node.data.is_none() || !path.contains("/objects/kiste-v1/tmp/"))
+    );
+    drop(server);
+    fixture.ok(&["verify", "--remote"]);
 }
 
 #[test]

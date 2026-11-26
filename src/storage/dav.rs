@@ -322,6 +322,26 @@ impl Dav {
         Ok(response)
     }
 
+    fn send_with_lock_retry(
+        mut request: impl FnMut() -> Result<RequestBuilder>,
+        action: &str,
+    ) -> Result<Response> {
+        // HTTP 423 explicitly rejected the request. Retry the same conditional operation.
+        for delay in [1, 2, 4] {
+            let response = Self::send(request()?, action)?;
+            if response.status() != StatusCode::LOCKED {
+                return Ok(response);
+            }
+            tracing::warn!(
+                action,
+                retry_in_seconds = delay,
+                "waiting for a WebDAV resource lock"
+            );
+            thread::sleep(Duration::from_secs(delay));
+        }
+        Self::send(request()?, action)
+    }
+
     fn response_bytes(response: Response, limit: usize) -> Result<Vec<u8>> {
         Self::read_response(response, limit, None)
     }
@@ -359,7 +379,7 @@ impl Dav {
             404 => "check the share mount and object path",
             409 => "check the destination collection",
             412 => "the resource or lock changed; start the operation again",
-            423 => return Busy.into(),
+            423 => return anyhow::Error::new(Busy).context(action.to_owned()),
             507 => "free space or increase the server storage quota",
             301..=399 => "configure the canonical storage URL because redirects are disabled",
             _ => "check the WebDAV server configuration",
@@ -370,7 +390,7 @@ impl Dav {
     fn retry_read<T>(mut request: impl FnMut() -> Result<T>) -> Result<T> {
         for delay in [1, 2] {
             match request() {
-                Err(err) if err.downcast_ref::<Interrupted>().is_some() => {
+                Err(err) if err.downcast_ref::<Interrupted>().is_some() || is_busy(&err) => {
                     thread::sleep(Duration::from_secs(delay))
                 }
                 result => return result,
@@ -413,7 +433,10 @@ impl Dav {
             if collections.contains(url.as_str()) {
                 continue;
             }
-            let response = Self::send(self.request("MKCOL", &url), "create object collection")?;
+            let response = Self::send_with_lock_retry(
+                || Ok(self.request("MKCOL", &url)),
+                "create object collection",
+            )?;
             match response.status() {
                 StatusCode::CREATED => {}
                 StatusCode::METHOD_NOT_ALLOWED => {
@@ -691,17 +714,23 @@ impl Dav {
             ],
         );
         let size = bytes.len() as u64;
-        let body = if progress.visible() {
-            let phase = if raw_size == 0 { "Saving" } else { "Uploading" };
-            let reader = progress.body(phase, Cursor::new(bytes.to_vec()), size, raw_size);
-            Body::sized(reader, size)
-        } else {
-            Body::from(bytes.to_vec())
-        };
-        let res = Self::send(
-            self.request("PUT", &staging)
-                .header(header::IF_NONE_MATCH, "*")
-                .body(body),
+        let res = Self::send_with_lock_retry(
+            || {
+                if let Some(guard) = guard {
+                    guard.check()?;
+                }
+                let body = if progress.visible() {
+                    let phase = if raw_size == 0 { "Saving" } else { "Uploading" };
+                    let reader = progress.body(phase, Cursor::new(bytes.to_vec()), size, raw_size);
+                    Body::sized(reader, size)
+                } else {
+                    Body::from(bytes.to_vec())
+                };
+                Ok(self
+                    .request("PUT", &staging)
+                    .header(header::IF_NONE_MATCH, "*")
+                    .body(body))
+            },
             "upload staged object",
         )?;
         match res.status() {
@@ -718,17 +747,23 @@ impl Dav {
                 "staged object failed read-back verification"
             );
             progress.phase("Saving");
-            let mut request = self
-                .request("MOVE", &staging)
-                .header("Destination", url.as_str())
-                .header("Overwrite", "F");
-            if let Some(guard) = guard {
-                guard.check()?;
-                if let Some((resource, token)) = guard.condition() {
-                    request = request.header("If", format!("<{resource}> (<{token}>)"));
+            let mut ready_to_send = false;
+            let move_object = || {
+                ready_to_send = false;
+                let mut request = self
+                    .request("MOVE", &staging)
+                    .header("Destination", url.as_str())
+                    .header("Overwrite", "F");
+                if let Some(guard) = guard {
+                    guard.check()?;
+                    if let Some((resource, token)) = guard.condition() {
+                        request = request.header("If", format!("<{resource}> (<{token}>)"));
+                    }
                 }
-            }
-            match Self::send(request, "publish immutable object") {
+                ready_to_send = true;
+                Ok(request)
+            };
+            match Self::send_with_lock_retry(move_object, "publish immutable object") {
                 Ok(response) => match response.status() {
                     StatusCode::CREATED => Ok(true),
                     StatusCode::PRECONDITION_FAILED => {
@@ -743,7 +778,7 @@ impl Dav {
                     }
                     status => Err(Self::failure("publish immutable object", status)),
                 },
-                Err(err) if err.downcast_ref::<Interrupted>().is_some() => {
+                Err(err) if ready_to_send && err.downcast_ref::<Interrupted>().is_some() => {
                     match self.get_url(url, DESCRIPTOR_LIMIT.max(CHUNK_LIMIT + 1))? {
                         Some(published) if published == bytes => Ok(true),
                         Some(_) => Ok(false),
