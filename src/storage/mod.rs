@@ -1,7 +1,10 @@
 pub mod dav;
 pub mod local;
 
-use crate::{downloads::Download, model::Hash};
+use crate::{
+    model::Hash,
+    transfers::{Download, Upload},
+};
 use anyhow::{Result, bail};
 use serde::Serialize;
 use std::{collections::BTreeMap, fmt, io::Read, time::SystemTime};
@@ -91,7 +94,13 @@ pub trait Store: Sync {
     fn chunk_sizes(&self, hashes: &[Hash]) -> Result<BTreeMap<Hash, u64>>;
 
     /// True if this call published the bytes; false if the final name already exists.
-    fn publish(&self, object: Object, bytes: &[u8], guard: Option<&dyn Lease>) -> Result<bool>;
+    fn publish(
+        &self,
+        object: Object,
+        bytes: &[u8],
+        guard: Option<&dyn Lease>,
+        progress: &Upload<'_>,
+    ) -> Result<bool>;
 
     fn lock(&self) -> Result<Option<Box<dyn Lease + '_>>>;
 

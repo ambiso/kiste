@@ -3,7 +3,6 @@
 mod auth;
 mod config;
 mod content;
-mod downloads;
 mod du;
 mod fsutil;
 mod gc;
@@ -11,6 +10,7 @@ mod model;
 mod project_fs;
 mod state;
 mod storage;
+mod transfers;
 mod workspace;
 mod worktrees;
 
@@ -544,7 +544,7 @@ fn main() -> ExitCode {
     };
     tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(downloads::TraceWriter::default)
+        .with_writer(transfers::TraceWriter::default)
         .init();
     if let Err(err) = run(cli) {
         eprintln!("kiste: {err:#}");

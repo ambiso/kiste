@@ -5,21 +5,21 @@ use super::{
 use crate::{
     auth::{self, BasicCredentials, Credentials, HTTP_TIMEOUT},
     config::{url_path, valid_file_id},
-    downloads::Download,
     fsutil,
     model::{CHUNK_LIMIT, DESCRIPTOR_LIMIT, FILE_LIMIT, Hash, LOCK_LIMIT, portable},
+    transfers::{Download, Upload},
 };
 use anyhow::{Context, Result, ensure};
 use percent_encoding::percent_decode_str;
 use reqwest::{
     Method, StatusCode, Url,
-    blocking::{Client, RequestBuilder, Response},
+    blocking::{Body, Client, RequestBuilder, Response},
     header,
 };
 use roxmltree::{Document, Node};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
+    io::{Cursor, Read},
     sync::Mutex,
     thread,
     time::{Duration, Instant, SystemTime},
@@ -594,7 +594,13 @@ impl Dav {
         Ok(true)
     }
 
-    fn stage_move(&self, url: &Url, bytes: &[u8], guard: Option<&dyn Lease>) -> Result<bool> {
+    fn stage_move(
+        &self,
+        url: &Url,
+        bytes: &[u8],
+        guard: Option<&dyn Lease>,
+        progress: &Upload<'_>,
+    ) -> Result<bool> {
         let staging = url_path(
             &self.base,
             [
@@ -604,10 +610,17 @@ impl Dav {
                 &Uuid::new_v4().to_string(),
             ],
         );
+        let size = bytes.len() as u64;
+        let body = if progress.visible() {
+            let reader = progress.body("Uploading", Cursor::new(bytes.to_vec()), size);
+            Body::sized(reader, size)
+        } else {
+            Body::from(bytes.to_vec())
+        };
         let res = Self::send(
             self.request("PUT", &staging)
                 .header(header::IF_NONE_MATCH, "*")
-                .body(bytes.to_owned()),
+                .body(body),
             "upload staged object",
         )?;
         match res.status() {
@@ -615,6 +628,7 @@ impl Dav {
             status => return Err(Self::failure("upload staged object", status)),
         }
         let result = (|| {
+            progress.wait("Verifying upload");
             let readback = self
                 .get_url(&staging, bytes.len())?
                 .context("staged object disappeared")?;
@@ -622,6 +636,7 @@ impl Dav {
                 bytes == readback,
                 "staged object failed read-back verification"
             );
+            progress.wait("Saving to store");
             let mut request = self
                 .request("MOVE", &staging)
                 .header("Destination", url.as_str())
@@ -846,7 +861,13 @@ impl Store for Dav {
         Ok(sizes)
     }
 
-    fn publish(&self, object: Object, bytes: &[u8], guard: Option<&dyn Lease>) -> Result<bool> {
+    fn publish(
+        &self,
+        object: Object,
+        bytes: &[u8],
+        guard: Option<&dyn Lease>,
+        progress: &Upload<'_>,
+    ) -> Result<bool> {
         let parts = object.segments();
         self.mkcol(&parts[..4])?;
         self.mkcol(&[
@@ -854,7 +875,7 @@ impl Store for Dav {
             OBJECTS_NAMESPACE.into(),
             "tmp".into(),
         ])?;
-        self.stage_move(&url_path(&self.base, parts), bytes, guard)
+        self.stage_move(&url_path(&self.base, parts), bytes, guard, progress)
     }
 
     fn lock(&self) -> Result<Option<Box<dyn Lease + '_>>> {

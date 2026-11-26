@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use indicatif::{HumanBytes, MultiProgress, ProgressBar, ProgressStyle};
 use std::{
     cell::Cell,
@@ -60,7 +60,7 @@ impl Transfers {
         if show_bars {
             bar.set_length(total);
             bar.set_style(style(
-                "Total [{wide_bar:.green/dim}] {bytes}/{total_bytes} raw {percent}%",
+                "Download total [{wide_bar:.green/dim}] {bytes}/{total_bytes} raw {percent}%",
             ));
             DISPLAY.add(bar.clone());
             bar.tick();
@@ -98,20 +98,8 @@ impl Transfers {
         transfer
     }
 
-    pub fn publishing<T>(&self, name: &str, operation: impl FnOnce() -> Result<T>) -> Result<T> {
-        if !self.show_bars {
-            return operation();
-        }
-        let row = ProgressBar::hidden()
-            .with_style(style("{spinner:.cyan} Saving to store {msg:45!} {elapsed}"))
-            .with_message(name.to_owned());
-        DISPLAY.insert_before(&self.total, row.clone());
-        row.enable_steady_tick(Duration::from_millis(125));
-        let result = operation();
-        row.disable_steady_tick();
-        row.finish_and_clear();
-        DISPLAY.remove(&row);
-        result
+    pub fn start_upload<'a>(&self, name: &'a str, cancelled: &'a AtomicBool) -> Upload<'a> {
+        Upload::open(name, self.quiet, Some(&self.total), Some(cancelled))
     }
 
     pub fn summarize(&self, unit: &str) {
@@ -234,6 +222,116 @@ impl Drop for Download<'_> {
             self.bar.finish_and_clear();
             DISPLAY.remove(&self.bar);
         }
+    }
+}
+
+pub struct Upload<'a> {
+    name: &'a str,
+    bar: Option<ProgressBar>,
+    cancelled: Option<&'a AtomicBool>,
+}
+
+impl<'a> Upload<'a> {
+    pub fn new(name: &'a str, quiet: bool) -> Self {
+        Self::open(name, quiet, None, None)
+    }
+
+    fn open(
+        name: &'a str,
+        quiet: bool,
+        before: Option<&ProgressBar>,
+        cancelled: Option<&'a AtomicBool>,
+    ) -> Self {
+        let bar = (!quiet && io::stderr().is_terminal() && !DISPLAY.is_hidden()).then(|| {
+            let row = ProgressBar::hidden().with_message(name.to_owned());
+            match before {
+                Some(total) => DISPLAY.insert_before(total, row),
+                None => DISPLAY.add(row),
+            }
+        });
+        let upload = Self {
+            name,
+            bar,
+            cancelled,
+        };
+        upload.wait("Checking store");
+        if let Some(bar) = &upload.bar {
+            bar.enable_steady_tick(Duration::from_millis(125));
+        }
+        upload
+    }
+
+    pub fn check_active(&self) -> Result<()> {
+        ensure!(
+            !self
+                .cancelled
+                .is_some_and(|flag| flag.load(Ordering::Relaxed)),
+            "enrollment cancelled"
+        );
+        Ok(())
+    }
+
+    pub fn visible(&self) -> bool {
+        self.bar.is_some()
+    }
+
+    pub fn object(&self, object: impl std::fmt::Display) {
+        if let Some(bar) = &self.bar {
+            bar.set_message(format!("{object}  {}", self.name));
+        }
+    }
+
+    pub fn wait(&self, phase: &'static str) {
+        if let Some(bar) = &self.bar {
+            bar.set_style(style("{spinner:.cyan} {prefix} {msg:42!} {elapsed}"));
+            bar.set_prefix(phase);
+            bar.reset_elapsed();
+            bar.tick();
+        }
+    }
+
+    pub fn body<R: Read>(&self, phase: &'static str, reader: R, size: u64) -> impl Read + use<R> {
+        if let Some(bar) = &self.bar {
+            bar.reset();
+            bar.set_length(size);
+            bar.set_prefix(phase);
+            bar.set_style(style(
+                "{prefix} {msg:34!} [{wide_bar:.cyan/dim}] {bytes}/{total_bytes} {bytes_per_sec}",
+            ));
+            bar.tick();
+        }
+        UploadBody {
+            reader,
+            bar: self.bar.clone(),
+        }
+    }
+}
+
+impl Drop for Upload<'_> {
+    fn drop(&mut self) {
+        if let Some(bar) = &self.bar {
+            bar.disable_steady_tick();
+            bar.finish_and_clear();
+            DISPLAY.remove(bar);
+        }
+    }
+}
+
+struct UploadBody<R> {
+    reader: R,
+    bar: Option<ProgressBar>,
+}
+
+impl<R: Read> Read for UploadBody<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let limit = buffer.len().min(64 * 1024);
+        let count = self.reader.read(&mut buffer[..limit])?;
+        if count != 0
+            && let Some(bar) = &self.bar
+        {
+            bar.inc(count as u64);
+        }
+        Ok(count)
     }
 }
 

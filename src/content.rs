@@ -1,9 +1,9 @@
 use crate::{
     config::{Chunking, Compression},
-    downloads::{self, Transfers},
     fsutil,
     model::{CHUNK_LIMIT, Chunk, DESCRIPTOR_LIMIT, Descriptor, FILE_LIMIT, Hash},
     storage::{Kind, Lease, Object, Store},
+    transfers::{self, Transfers, Upload},
 };
 use anyhow::{Context, Result, bail, ensure};
 use fastcdc::v2020::StreamCDC;
@@ -259,7 +259,7 @@ impl Content<'_, '_> {
                 .context("download size overflow")
         })?;
         let transfers = Transfers::new(total, quiet);
-        downloads::parallel(
+        transfers::parallel(
             jobs,
             chunks.into_values(),
             |job, _| {
@@ -380,15 +380,16 @@ pub fn upload(
     store: &dyn Store,
     cache: &Cache,
     lease: Option<&dyn Lease>,
-    check_active: &dyn Fn() -> Result<()>,
+    progress: &Upload<'_>,
 ) -> Result<()> {
     let tick = || {
-        check_active()?;
+        progress.check_active()?;
         lease.map_or(Ok(()), Lease::check)
     };
     tick()?;
     let key = object(Kind::File, hash);
     if let Some(existing) = store.get(key)? {
+        progress.wait("Verifying existing file");
         verify_remote(store, hash, Some(&existing), Some(cache), &tick)?;
         return Ok(());
     }
@@ -403,6 +404,8 @@ pub fn upload(
     let mut hasher = Sha256::new();
     for piece in stream {
         tick()?;
+        progress.object(format_args!("chunk {}", descriptor.chunks.len() + 1));
+        progress.wait("Checking store");
         let piece = piece.context("read FastCDC chunk")?;
         hasher.update(&piece.data);
         let chunk = Chunk {
@@ -417,7 +420,7 @@ pub fn upload(
             }
             None => {
                 let bytes = encode_chunk(&piece.data, compression)?;
-                if store.publish(chunk_key, &bytes, lease)? {
+                if store.publish(chunk_key, &bytes, lease, progress)? {
                     bytes
                 } else {
                     let winner = store
@@ -437,9 +440,11 @@ pub fn upload(
     );
     let encoded = descriptor.encode()?;
     tick()?;
-    if store.publish(key, &encoded, lease)? {
+    progress.object("descriptor");
+    if store.publish(key, &encoded, lease, progress)? {
         cache.save(key, &encoded)?;
     } else {
+        progress.wait("Verifying existing file");
         verify_remote(store, hash, None, Some(cache), &tick)?;
     }
     Ok(())

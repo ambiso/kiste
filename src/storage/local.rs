@@ -2,6 +2,7 @@ use super::{Kind, Lease, Listed, OBJECTS_DIRECTORY, OBJECTS_NAMESPACE, Object, S
 use crate::{
     fsutil,
     model::{CHUNK_LIMIT, DESCRIPTOR_LIMIT, Hash},
+    transfers::Upload,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -74,7 +75,13 @@ impl Store for Local {
             .collect()
     }
 
-    fn publish(&self, object: Object, bytes: &[u8], guard: Option<&dyn Lease>) -> Result<bool> {
+    fn publish(
+        &self,
+        object: Object,
+        bytes: &[u8],
+        guard: Option<&dyn Lease>,
+        progress: &Upload<'_>,
+    ) -> Result<bool> {
         ensure!(
             guard.is_some(),
             "local object publication requires the store lock"
@@ -85,7 +92,8 @@ impl Store for Local {
         }
         let parent = path.parent().context("missing object parent")?;
         fs::create_dir_all(parent)?;
-        fsutil::atomic_write(&path, bytes, false)?;
+        let source = progress.body("Writing", bytes, bytes.len() as u64);
+        fsutil::atomic_write(&path, source, false)?;
         Ok(true)
     }
 

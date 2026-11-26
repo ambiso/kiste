@@ -1,7 +1,6 @@
 use crate::{
     config::{CONFIG_LIMIT, Config, Storage},
     content::{Content, snapshot, snapshot_stream, upload, verify_remote},
-    downloads::{self, Transfers},
     model::{
         CONFIG, Files, Hash, LOCK_LIMIT, LOCKFILE, beneath, component, fold, lock_bytes,
         parse_lock, portable, reserved_project_path,
@@ -9,6 +8,7 @@ use crate::{
     project_fs::{self, ProjectDir},
     state::{Baseline, Pending, State},
     storage::{Kind, Lease, Object, Store},
+    transfers::{self, Transfers, Upload},
     worktrees::{self, Worktrees},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -282,7 +282,7 @@ impl Workspace {
                     remote,
                     &self.state.cache,
                     lease.as_deref(),
-                    &|| Ok(()),
+                    &Upload::new(path, quiet),
                 )?;
             }
             if !quiet {
@@ -365,7 +365,7 @@ impl Workspace {
         let lease_ref = lease.as_deref();
         // Identical files share a descriptor, so only one worker needs to publish it.
         let published = Mutex::new(BTreeMap::<Hash, Arc<Mutex<bool>>>::new());
-        downloads::parallel(
+        transfers::parallel(
             jobs,
             files.iter(),
             |(path, file), cancelled| {
@@ -391,30 +391,19 @@ impl Workspace {
                 let span = tracing::debug_span!("source_publish", %path, %hash);
                 let _publishing = span.enter();
                 tracing::debug!("publishing source");
-                transfers
-                    .publishing(path, || {
-                        let entry = published
-                            .lock()
-                            .expect("enrollment publication map lock poisoned")
-                            .entry(hash)
-                            .or_default()
-                            .clone();
-                        let mut done = entry.lock().expect("enrollment publication lock poisoned");
-                        if !*done {
-                            upload(
-                                snapshot,
-                                hash,
-                                policy,
-                                remote,
-                                cache,
-                                lease_ref,
-                                &check_active,
-                            )?;
-                            *done = true;
-                        }
-                        Ok(())
-                    })
-                    .with_context(|| format!("publish enrollment source {path:?}"))?;
+                let progress = transfers.start_upload(path, cancelled);
+                let entry = published
+                    .lock()
+                    .expect("enrollment publication map lock poisoned")
+                    .entry(hash)
+                    .or_default()
+                    .clone();
+                let mut done = entry.lock().expect("enrollment publication lock poisoned");
+                if !*done {
+                    upload(snapshot, hash, policy, remote, cache, lease_ref, &progress)
+                        .with_context(|| format!("publish enrollment source {path:?}"))?;
+                    *done = true;
+                }
                 tracing::debug!("source published");
                 Ok((target, hash))
             },
