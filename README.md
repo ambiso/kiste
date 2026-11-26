@@ -17,7 +17,11 @@ lode add assets
 
 `lode init` takes a storage backend. The Nextcloud backend accepts a hostname or a full HTTPS URL. A hostname uses HTTPS by default.
 
+Use `lode folder-id` to look up the Nextcloud folder’s ID and store it as `storage.file_id` in `lode.ncl`. Collaborators can then use the same configuration even if the share appears under different names in their accounts. [Identify a folder by file ID](docs/nextcloud.md#identify-a-folder-by-file-id)
+
 Add the suggested managed root patterns to `.gitignore`. The first network operation asks you to trust the configured Nextcloud instance and folder, then opens browser login if it needs a credential. Commit `lode.ncl`, `lode.lock`, and the ignore patterns. Have your build or launcher run `lode sync` first and stop if sync fails.
+
+If the configured Nextcloud folder already contains the originals, initialize the project and then run `lode enroll` followed by `lode sync`. Enrollment preserves the folder layout and records it in `lode.lock`. The originals stay in Nextcloud. [Enrollment options](docs/nextcloud.md#enroll-existing-nextcloud-files)
 
 Run commands from the project root or a subdirectory. Lode searches upward for `lode.ncl`. Use `--project PATH` to select a project explicitly. File arguments resolve from the current directory when it is inside that project, and from the project root otherwise.
 

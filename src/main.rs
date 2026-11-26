@@ -84,6 +84,8 @@ enum Action {
     Login,
     /// Forget the Nextcloud app credential on this machine.
     Logout,
+    /// Print the configured Nextcloud folder's server-assigned file ID.
+    FolderId,
     /// Record selected files or directories after publishing verified remote objects.
     Add {
         #[arg(required = true)]
@@ -93,6 +95,20 @@ enum Action {
             help = "Allow recording unchanged files from an earlier checkout"
         )]
         allow_stale: bool,
+    },
+    /// Record existing Nextcloud files in lode.lock.
+    Enroll {
+        #[arg(
+            value_name = "REMOTE_SUBDIR",
+            help = "Source path within the configured Nextcloud folder"
+        )]
+        source: Option<String>,
+        #[arg(
+            long,
+            value_name = "MANAGED_PATH",
+            help = "Project-relative destination. Defaults to the only managed root."
+        )]
+        into: Option<String>,
     },
     /// Remove selected references from lode.lock and retain working files.
     Rm {
@@ -144,8 +160,18 @@ enum InitBackend {
             help = "Nextcloud host or URL. A bare host uses HTTPS."
         )]
         server: String,
-        #[arg(long, value_name = "SHARE_PATH")]
-        remote_directory: String,
+        #[arg(
+            long,
+            value_name = "SHARE_PATH",
+            required_unless_present = "remote_file_id"
+        )]
+        remote_directory: Option<String>,
+        #[arg(
+            long,
+            value_name = "FILE_ID",
+            help = "Resolve the folder by its Nextcloud file ID"
+        )]
+        remote_file_id: Option<String>,
     },
     /// Use an existing filesystem directory separate from the project.
     Local {
@@ -207,17 +233,24 @@ fn init(cwd: &Path, cli: &Cli, options: &Init) -> Result<()> {
         InitBackend::Nextcloud {
             server,
             remote_directory,
+            remote_file_id,
         } => {
             let server = if server.contains("://") {
                 server.clone()
             } else {
                 format!("https://{server}")
             };
-            format!(
-                "    type = 'nextcloud,\n    server = {},\n    directory = {},\n",
-                nickel_string(&server),
-                nickel_string(remote_directory)
-            )
+            let mut fields = format!(
+                "    type = 'nextcloud,\n    server = {},\n",
+                nickel_string(&server)
+            );
+            if let Some(directory) = remote_directory {
+                fields.push_str(&format!("    directory = {},\n", nickel_string(directory)));
+            }
+            if let Some(id) = remote_file_id {
+                fields.push_str(&format!("    file_id = {},\n", nickel_string(id)));
+            }
+            fields
         }
     };
     let roots = options
@@ -252,7 +285,8 @@ fn init(cwd: &Path, cli: &Cli, options: &Init) -> Result<()> {
             println!("  /{}/", path.replace('[', "\\[").replace(']', "\\]"));
         }
         if matches!(config.storage, Storage::Nextcloud { .. }) {
-            println!("Create or share the configured Nextcloud folder before running lode add.");
+            println!("Create or share the configured Nextcloud folder before publishing assets.");
+            println!("Run lode enroll to record any files already in that folder.");
         }
     }
     Ok(())
@@ -273,13 +307,14 @@ fn remote<'a>(
         let store: Box<dyn Store> = match effective {
             Storage::Local { directory, .. } => Box::new(Local::new(directory, project)?),
             Storage::Nextcloud {
-                server, directory, ..
+                server,
+                directory,
+                file_id,
+                ..
             } => {
                 auth::trust(
                     trust_path,
-                    &effective.identity(),
-                    server,
-                    directory,
+                    effective,
                     !cli.non_interactive && !cli.credentials_stdin,
                     cli.trust_store,
                 )?;
@@ -297,7 +332,13 @@ fn remote<'a>(
                         ),
                     }
                 };
-                Box::new(Dav::new(client, credentials, directory)?)
+                Box::new(Dav::new(
+                    client,
+                    credentials,
+                    directory.as_deref(),
+                    file_id.as_deref(),
+                    cli.directory.is_some(),
+                )?)
             }
         };
         let _ = cell.set(store);
@@ -348,20 +389,10 @@ fn run(cli: Cli) -> Result<()> {
                 !cli.offline && !cli.non_interactive && !cli.credentials_stdin,
                 "browser login requires an interactive online session"
             );
-            let Storage::Nextcloud {
-                server, directory, ..
-            } = &effective
-            else {
+            let Storage::Nextcloud { server, .. } = &effective else {
                 bail!("login is available for Nextcloud storage")
             };
-            auth::trust(
-                &trust_path,
-                &effective.identity(),
-                server,
-                directory,
-                true,
-                cli.trust_store,
-            )?;
+            auth::trust(&trust_path, &effective, true, cli.trust_store)?;
             auth::login(server, cli.allow_local_http, &auth::client()?)?;
             if !cli.quiet {
                 println!("Saved the Nextcloud app credential in the system vault.");
@@ -380,8 +411,15 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Action::FolderId => {
+            println!("{}", remote()?.folder_id()?);
+            Ok(())
+        }
         Action::Add { paths, allow_stale } => {
             workspace.add(paths, &cwd, *allow_stale, remote()?, cli.quiet)
+        }
+        Action::Enroll { source, into } => {
+            workspace.enroll(source.as_deref(), into.as_deref(), &remote, cli.quiet)
         }
         Action::Rm { paths } => workspace.remove(paths, &cwd),
         Action::Sync { restore_missing } => workspace.sync(&remote, *restore_missing, cli.quiet),

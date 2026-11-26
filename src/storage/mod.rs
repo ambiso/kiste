@@ -2,9 +2,9 @@ pub mod dav;
 pub mod local;
 
 use crate::model::Hash;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::Serialize;
-use std::{fmt, time::SystemTime};
+use std::{collections::BTreeMap, fmt, io::Read, time::SystemTime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -52,6 +52,12 @@ pub struct Listed {
     pub etag: Option<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct EnrollmentFile {
+    pub size: u64,
+    pub etag: String,
+}
+
 pub trait Lease {
     fn check(&self) -> Result<()>;
 
@@ -82,6 +88,27 @@ pub trait Store {
 
     fn publication_stamp(&self) -> Result<Option<uuid::Uuid>> {
         Ok(None)
+    }
+
+    fn folder_id(&self) -> Result<String> {
+        bail!("folder IDs are available for Nextcloud storage")
+    }
+
+    fn enrollment_files(
+        &self,
+        _directory: Option<&str>,
+        _tick: &dyn Fn() -> Result<()>,
+    ) -> Result<BTreeMap<String, EnrollmentFile>> {
+        bail!("remote directory enrollment requires Nextcloud storage")
+    }
+
+    fn open_enrollment_file(
+        &self,
+        _directory: Option<&str>,
+        _path: &str,
+        _file: &EnrollmentFile,
+    ) -> Result<Box<dyn Read>> {
+        bail!("remote directory enrollment requires Nextcloud storage")
     }
 
     fn inventory(&self, tick: &dyn Fn() -> Result<()>) -> Result<Vec<Listed>>;

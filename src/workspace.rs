@@ -1,13 +1,13 @@
 use crate::{
     config::{CONFIG_LIMIT, Config, Storage},
-    content::{Content, snapshot, upload, verify_remote},
+    content::{Content, snapshot, snapshot_stream, upload, verify_remote},
     fsutil,
     model::{
         CONFIG, Files, Hash, LOCK_LIMIT, LOCKFILE, beneath, component, file_hash, fold, local_path,
         lock_bytes, parse_lock, portable, reserved_project_path,
     },
     state::{Baseline, Pending, State},
-    storage::{Kind, Object, Store},
+    storage::{Kind, Lease, Object, Store},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
@@ -148,6 +148,16 @@ fn current(project: &Path, path: &str) -> Result<Option<Hash>> {
         Ok(Some(file_hash(&path)?))
     } else {
         Ok(None)
+    }
+}
+
+fn release_after_save(lease: Option<Box<dyn Lease + '_>>) {
+    if let Some(guard) = lease
+        && let Err(err) = guard.release()
+    {
+        eprintln!(
+            "Saved lode.lock. WebDAV unlock could not be confirmed. The lease expires automatically. {err:#}"
+        );
     }
 }
 
@@ -314,11 +324,94 @@ impl Workspace {
             encoded,
             selected.into_iter().map(|(p, h)| (p, Some(h))).collect(),
         )?;
-        if let Some(guard) = lease
-            && let Err(err) = guard.release()
-        {
-            eprintln!(
-                "Saved lode.lock. WebDAV unlock could not be confirmed. The lease expires automatically. {err:#}"
+        release_after_save(lease);
+        Ok(())
+    }
+
+    pub fn enroll<'a>(
+        &mut self,
+        directory: Option<&str>,
+        into: Option<&str>,
+        remote: &dyn Fn() -> Result<&'a dyn Store>,
+        quiet: bool,
+    ) -> Result<()> {
+        ensure!(
+            matches!(self.effective_storage, Storage::Nextcloud { .. }),
+            "remote directory enrollment requires Nextcloud storage"
+        );
+        let destination = match (into, self.config.roots.as_slice()) {
+            (Some(path), _) => path,
+            (None, [root]) => root,
+            (None, _) => bail!("specify --into when the project has more than one managed root"),
+        };
+        portable(destination)?;
+        ensure!(
+            self.config
+                .roots
+                .iter()
+                .any(|root| root == destination || beneath(destination, root)),
+            "enrollment destination {destination:?} is outside configured roots"
+        );
+
+        let remote = remote()?;
+        let files = remote.enrollment_files(directory, &|| Ok(()))?;
+        ensure!(
+            !files.is_empty(),
+            "the Nextcloud enrollment directory has no source files"
+        );
+        let mut next = self.desired.clone();
+        for path in files.keys() {
+            // Validate the complete prospective tree before writing objects.
+            next.entry(format!("{destination}/{path}"))
+                .or_insert_with(|| Hash::bytes(b""));
+        }
+        lock_bytes(&next, &self.config.roots)?;
+
+        let lease = remote.lock()?;
+        remote.begin_publish(lease.as_deref())?;
+        let tick = || lease.as_deref().map_or(Ok(()), Lease::check);
+        let mut published = BTreeSet::new();
+        for (path, file) in &files {
+            let target = format!("{destination}/{path}");
+            tick()?;
+            let (hash, snapshot) = (|| {
+                let source = remote.open_enrollment_file(directory, path, file)?;
+                snapshot_stream(source, file.size, &self.state.directory, &tick)
+            })()
+            .with_context(|| format!("read Nextcloud source {path:?}"))?;
+            ensure!(
+                self.desired
+                    .get(&target)
+                    .is_none_or(|locked| *locked == hash),
+                "destination {target:?} is already recorded with different content; choose a different --into directory"
+            );
+            if published.insert(hash) {
+                upload(
+                    &snapshot,
+                    hash,
+                    (&self.config.chunking, self.config.compression),
+                    remote,
+                    &self.state.cache,
+                    lease.as_deref(),
+                )?;
+            }
+            next.insert(target, hash);
+            if !quiet {
+                eprintln!("Verified {path}");
+            }
+        }
+        ensure!(
+            remote.enrollment_files(directory, &tick)? == files,
+            "Nextcloud source directory changed during enrollment; rerun lode enroll"
+        );
+        let encoded = lock_bytes(&next, &self.config.roots)?;
+        tick()?;
+        self.commit_lock(encoded, BTreeMap::new())?;
+        release_after_save(lease);
+        if !quiet {
+            println!(
+                "Recorded {} files in {LOCKFILE}. Run lode sync to materialize them.",
+                files.len()
             );
         }
         Ok(())

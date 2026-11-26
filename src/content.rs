@@ -215,41 +215,49 @@ impl Content<'_, '_> {
 }
 
 pub fn snapshot(path: &Path, workdir: &Path) -> Result<(Hash, tempfile::NamedTempFile)> {
-    let mut temp = tempfile::NamedTempFile::new_in(workdir)?;
     let source = fsutil::open(path)?;
     let before = source.metadata()?;
+    let staged = snapshot_stream(&source, before.len(), workdir, &|| Ok(()))
+        .with_context(|| format!("stage {}", path.display()))?;
+    let after = source.metadata()?;
     ensure!(
-        before.len() <= FILE_LIMIT,
-        "{} exceeds the v1 file size limit",
-        path.display()
-    );
-    let mut source = source.take(FILE_LIMIT + 1);
-    let hash = {
-        let mut reader = Snapshot {
-            reader: &mut source,
-            writer: &mut temp,
-        };
-        Hash::reader(&mut reader)?
-    };
-    temp.flush()?;
-    let after = source.get_ref().metadata()?;
-    ensure!(
-        before.len() == after.len()
-            && before.modified()? == after.modified()?
-            && temp.as_file().metadata()?.len() == before.len(),
+        before.len() == after.len() && before.modified()? == after.modified()?,
         "{} changed while being read",
         path.display()
+    );
+    Ok(staged)
+}
+
+pub fn snapshot_stream(
+    source: impl Read,
+    size: u64,
+    workdir: &Path,
+    tick: &dyn Fn() -> Result<()>,
+) -> Result<(Hash, tempfile::NamedTempFile)> {
+    ensure!(size <= FILE_LIMIT, "file exceeds the v1 file size limit");
+    let mut temp = tempfile::NamedTempFile::new_in(workdir)?;
+    let hash = Hash::reader(Snapshot {
+        reader: source.take(size + 1),
+        writer: &mut temp,
+        tick,
+    })?;
+    temp.flush()?;
+    ensure!(
+        temp.as_file().metadata()?.len() == size,
+        "file size changed while being read"
     );
     Ok((hash, temp))
 }
 
 struct Snapshot<'a, R, W> {
-    reader: &'a mut R,
-    writer: &'a mut W,
+    reader: R,
+    writer: W,
+    tick: &'a dyn Fn() -> Result<()>,
 }
 
 impl<R: Read, W: Write> Read for Snapshot<'_, R, W> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        (self.tick)().map_err(std::io::Error::other)?;
         let read = self.reader.read(buf)?;
         self.writer.write_all(&buf[..read])?;
         Ok(read)

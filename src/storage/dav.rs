@@ -1,9 +1,9 @@
-use super::{Interrupted, Kind, Lease, Listed, Object, Store};
+use super::{EnrollmentFile, Interrupted, Kind, Lease, Listed, Object, Store};
 use crate::{
     auth::{self, Credentials, HTTP_TIMEOUT},
-    config::url_path,
+    config::{url_path, valid_file_id},
     fsutil,
-    model::{CHUNK_LIMIT, DESCRIPTOR_LIMIT, Hash},
+    model::{CHUNK_LIMIT, DESCRIPTOR_LIMIT, FILE_LIMIT, Hash, LOCK_LIMIT, portable},
 };
 use anyhow::{Context, Result, ensure};
 use percent_encoding::percent_decode_str;
@@ -15,18 +15,25 @@ use reqwest::{
 use roxmltree::{Document, Node};
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
     thread,
     time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
 
 const XML_LIMIT: usize = 32 * 1024 * 1024;
+const ENROLLMENT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const LEASE_REQUEST: &str = "Second-90";
 const LEASE_MARGIN: Duration = Duration::from_secs(25);
 const PROPERTIES: &str = r#"<?xml version="1.0"?>
 <d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/>
 <d:getlastmodified/><d:getetag/></d:prop></d:propfind>"#;
+const NEXTCLOUD_NS: &str = "http://owncloud.org/ns";
+const FILE_ID_PROPERTIES: &str = r#"<?xml version="1.0"?>
+<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+  <d:prop><d:resourcetype/><oc:fileid/></d:prop>
+</d:propfind>"#;
 const GUARD_FILE: &str = "lode-maintenance-lock";
 const PUBLICATION_STAMP: &str = "lode-publication-stamp";
 const GUARD_CONTENT: &[u8] = b"lode store coordination v1\n";
@@ -35,6 +42,7 @@ pub struct Dav {
     client: Client,
     credentials: Credentials,
     base: Url,
+    file_id: Option<String>,
     collections: RefCell<BTreeSet<String>>,
 }
 
@@ -62,19 +70,97 @@ pub fn is_busy(err: &anyhow::Error) -> bool {
 }
 
 impl Dav {
-    pub fn new(client: Client, credentials: Credentials, directory: &str) -> Result<Self> {
+    pub fn new(
+        client: Client,
+        credentials: Credentials,
+        directory: Option<&str>,
+        file_id: Option<&str>,
+        explicit_directory: bool,
+    ) -> Result<Self> {
         let uid = credentials.uid.as_ref().context("missing DAV user ID")?;
-        let base = url_path(
-            &credentials.server,
-            ["remote.php", "dav", "files", uid]
-                .into_iter()
-                .chain(directory.split('/')),
-        );
-        Ok(Self {
+        let dav_root = url_path(&credentials.server, ["remote.php", "dav", ""]);
+        let files_root = url_path(&dav_root, ["files", uid]);
+        let base = directory
+            .map(|path| url_path(&files_root, path.split('/')))
+            .unwrap_or_else(|| files_root.clone());
+        let mut dav = Self {
             client,
             credentials,
             base,
+            file_id: file_id.map(str::to_owned),
             collections: RefCell::new(BTreeSet::new()),
+        };
+        if let Some(file_id) = file_id
+            && !explicit_directory
+        {
+            dav.base = dav.find_folder(&dav_root, &files_root, file_id)?;
+        }
+        dav.check_folder_id()?;
+        Ok(dav)
+    }
+
+    fn check_folder_id(&self) -> Result<()> {
+        if let Some(file_id) = &self.file_id {
+            ensure!(
+                self.folder_id()? == *file_id,
+                "Nextcloud folder at the selected path does not match file_id {file_id}"
+            );
+        }
+        Ok(())
+    }
+
+    fn find_folder(&self, dav_root: &Url, files_root: &Url, id: &str) -> Result<Url> {
+        let scope = files_root
+            .path()
+            .strip_prefix(dav_root.path().trim_end_matches('/'))
+            .context("missing Nextcloud DAV search scope")?
+            .replace('&', "&amp;");
+        let body = format!(
+            r#"<?xml version="1.0"?>
+<d:searchrequest xmlns:d="DAV:" xmlns:oc="{NEXTCLOUD_NS}">
+  <d:basicsearch>
+    <d:select><d:prop><d:resourcetype/><oc:fileid/></d:prop></d:select>
+    <d:from><d:scope><d:href>{scope}</d:href><d:depth>infinity</d:depth></d:scope></d:from>
+    <d:where><d:eq><d:prop><oc:fileid/></d:prop><d:literal>{id}</d:literal></d:eq></d:where>
+    <d:orderby/>
+  </d:basicsearch>
+</d:searchrequest>"#
+        );
+        let resources = Self::retry_read(|| {
+            let response = Self::send(
+                self.request("SEARCH", dav_root)
+                    .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
+                    .body(body.clone()),
+                "find Nextcloud folder by file ID",
+            )?;
+            if response.status() != StatusCode::MULTI_STATUS {
+                return Err(Self::failure(
+                    "find Nextcloud folder by file ID",
+                    response.status(),
+                ));
+            }
+            parse_resources(dav_root, &Self::response_bytes(response, XML_LIMIT)?)
+        })
+        .context("Nextcloud folder lookup failed; use --directory with the known mount path")?;
+        let root_path = href_segments(files_root)?;
+        let mut matches = Vec::new();
+        for (path, property) in resources {
+            let relative = path
+                .strip_prefix(root_path.as_slice())
+                .filter(|relative| !relative.is_empty())
+                .context("Nextcloud folder lookup escaped the account’s files root")?;
+            ensure!(
+                property.collection && property.file_id.as_deref() == Some(id),
+                "Nextcloud file ID {id} did not identify a folder"
+            );
+            matches.push(url_path(files_root, relative));
+        }
+        ensure!(
+            matches.len() <= 1,
+            "Nextcloud folder with file ID {id} has multiple visible paths; select one with --directory"
+        );
+        matches.pop().with_context(|| {
+            format!("Nextcloud folder with file ID {id} is not visible to this account; check sharing or use --directory with the known mount path")
         })
     }
 
@@ -307,12 +393,21 @@ impl Dav {
     }
 
     fn list(&self, url: &Url, children: bool) -> Result<Option<Vec<Property>>> {
+        self.list_properties(url, children, PROPERTIES)
+    }
+
+    fn list_properties(
+        &self,
+        url: &Url,
+        children: bool,
+        properties: &'static str,
+    ) -> Result<Option<Vec<Property>>> {
         Self::retry_read(|| {
             let response = Self::send(
                 self.request("PROPFIND", url)
                     .header("Depth", if children { "1" } else { "0" })
                     .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
-                    .body(PROPERTIES),
+                    .body(properties),
                 "list WebDAV collection",
             )?;
             match response.status() {
@@ -326,7 +421,21 @@ impl Dav {
         })
     }
 
+    fn enrollment_base(&self, directory: Option<&str>) -> Result<Url> {
+        let Some(directory) = directory else {
+            return Ok(self.base.clone());
+        };
+        portable(directory).context("invalid Nextcloud source directory")?;
+        let parts = directory.split('/');
+        ensure!(
+            !parts.clone().next().is_some_and(is_object_directory),
+            "objects is reserved for the Lode store"
+        );
+        Ok(url_path(&self.base, parts))
+    }
+
     fn locked_guard(&self) -> Result<Option<DavLease<'_>>> {
+        self.check_folder_id()?;
         self.acquire(self.ensure_guard_resource()?, "*", true)
     }
 
@@ -630,7 +739,7 @@ impl Store for Dav {
         }
         ensure!(
             self.publication_stamp()? == Some(stamp),
-            "publication stamp changed during add"
+            "store publication stamp changed while publishing"
         );
         Ok(())
     }
@@ -645,6 +754,106 @@ impl Store for Dav {
                 Ok(stamp)
             })
             .transpose()
+    }
+
+    fn folder_id(&self) -> Result<String> {
+        let entry = self
+            .list_properties(&self.base, false, FILE_ID_PROPERTIES)?
+            .and_then(|mut entries| entries.pop())
+            .context("Nextcloud folder is missing")?;
+        ensure!(entry.collection, "expected a Nextcloud folder");
+        entry
+            .file_id
+            .context("Nextcloud folder has no valid file ID")
+    }
+
+    fn enrollment_files(
+        &self,
+        directory: Option<&str>,
+        tick: &dyn Fn() -> Result<()>,
+    ) -> Result<BTreeMap<String, EnrollmentFile>> {
+        let mut pending = vec![(self.enrollment_base(directory)?, String::new())];
+        let mut files = BTreeMap::new();
+        while let Some((url, prefix)) = pending.pop() {
+            tick()?;
+            let entries = self.list(&url, true)?.with_context(|| {
+                format!("Nextcloud enrollment directory is missing: {directory:?} {prefix:?}")
+            })?;
+            for item in entries {
+                if directory.is_none() && prefix.is_empty() && is_object_directory(&item.name) {
+                    continue;
+                }
+                let path = if prefix.is_empty() {
+                    item.name
+                } else {
+                    format!("{prefix}/{}", item.name)
+                };
+                portable(&path)?;
+                if item.collection {
+                    pending.push((item.url, path));
+                } else {
+                    let size = item
+                        .size
+                        .with_context(|| format!("missing size for {path:?}"))?;
+                    ensure!(
+                        size <= FILE_LIMIT,
+                        "source file {path:?} exceeds the v1 file size limit"
+                    );
+                    let etag = item
+                        .etag
+                        .with_context(|| format!("missing strong ETag for {path:?}"))?;
+                    ensure!(
+                        files.len() < LOCK_LIMIT / 64,
+                        "enrollment exceeds the lockfile size limit"
+                    );
+                    files.insert(path, EnrollmentFile { size, etag });
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    fn open_enrollment_file(
+        &self,
+        directory: Option<&str>,
+        path: &str,
+        file: &EnrollmentFile,
+    ) -> Result<Box<dyn Read>> {
+        portable(path)?;
+        ensure!(
+            directory.is_some() || !path.split('/').next().is_some_and(is_object_directory),
+            "objects is reserved for the Lode store"
+        );
+        let url = url_path(&self.enrollment_base(directory)?, path.split('/'));
+        let response = Self::retry_read(|| {
+            Self::send(
+                self.request("GET", &url)
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .header(header::IF_MATCH, &file.etag)
+                    .timeout(ENROLLMENT_DOWNLOAD_TIMEOUT),
+                "download enrollment source",
+            )
+        })?;
+        if response.status() != StatusCode::OK {
+            return Err(Self::failure(
+                "download enrollment source",
+                response.status(),
+            ));
+        }
+        ensure!(
+            response
+                .headers()
+                .get(header::ETAG)
+                .is_none_or(|etag| etag == file.etag.as_str()),
+            "source file ETag changed during enrollment"
+        );
+        ensure!(
+            response
+                .content_length()
+                .is_none_or(|size| size == file.size),
+            "source file length changed during enrollment"
+        );
+        Ok(Box::new(response))
     }
 
     fn inventory(&self, tick: &dyn Fn() -> Result<()>) -> Result<Vec<Listed>> {
@@ -780,6 +989,10 @@ impl Store for Dav {
     }
 }
 
+fn is_object_directory(name: &str) -> bool {
+    name.eq_ignore_ascii_case("objects")
+}
+
 fn parse_token(header: &str) -> Option<String> {
     let token = header.strip_prefix('<')?.strip_suffix('>')?;
     if token.len() > 512
@@ -859,6 +1072,7 @@ struct Property {
     size: Option<u64>,
     modified: Option<SystemTime>,
     etag: Option<String>,
+    file_id: Option<String>,
 }
 
 fn collection<'a>(entries: &'a [Property], name: &str) -> Result<Option<&'a Property>> {
@@ -871,15 +1085,44 @@ fn collection<'a>(entries: &'a [Property], name: &str) -> Result<Option<&'a Prop
 }
 
 fn parse_listing(url: &Url, bytes: &[u8], children: bool) -> Result<Vec<Property>> {
+    let base = href_segments(url)?;
+    let mut found_self = false;
+    let mut entries = Vec::new();
+    for (path, mut property) in parse_resources(url, bytes)? {
+        ensure!(
+            path.starts_with(&base)
+                && (path.len() == base.len() || (children && path.len() == base.len() + 1)),
+            "DAV response escaped requested listing depth"
+        );
+        if path.len() == base.len() {
+            found_self = true;
+            if children {
+                ensure!(property.collection, "expected a DAV collection");
+                continue;
+            }
+        }
+        property.url = if children {
+            url_path(url, [&property.name])
+        } else {
+            url.clone()
+        };
+        entries.push(property);
+    }
+    ensure!(
+        found_self,
+        "incomplete DAV listing: requested resource is missing"
+    );
+    Ok(entries)
+}
+
+fn parse_resources(url: &Url, bytes: &[u8]) -> Result<Vec<(Vec<String>, Property)>> {
     let xml = parse_xml(bytes)?;
     let root = xml.root_element();
     ensure!(
         root.has_tag_name(("DAV:", "multistatus")),
         "expected DAV multistatus"
     );
-    let base = href_segments(url)?;
     let mut seen = BTreeSet::new();
-    let mut found_self = false;
     let mut entries = Vec::new();
     for res in root.children().filter(Node::is_element) {
         ensure!(
@@ -910,16 +1153,12 @@ fn parse_listing(url: &Url, bytes: &[u8], children: bool) -> Result<Vec<Property
             "DAV multistatus href is outside the storage origin"
         );
         let path = href_segments(&href)?;
-        ensure!(
-            path.starts_with(&base)
-                && (path.len() == base.len() || (children && path.len() == base.len() + 1)),
-            "DAV response escaped requested listing depth"
-        );
         ensure!(seen.insert(path.clone()), "duplicate href in DAV listing");
         let mut types = None;
         let mut size = None;
         let mut modified = None;
         let mut etag = None;
+        let mut file_id = None;
         let mut props_seen = BTreeSet::new();
         for propstat in res
             .children()
@@ -939,6 +1178,14 @@ fn parse_listing(url: &Url, bytes: &[u8], children: bool) -> Result<Vec<Property
             let prop = child(propstat, "prop").context("missing DAV properties")?;
             for property in prop.children().filter(Node::is_element) {
                 let tag = property.tag_name();
+                if tag.namespace() == Some(NEXTCLOUD_NS) && tag.name() == "fileid" {
+                    ensure!(props_seen.insert("oc:fileid"), "duplicate DAV file ID");
+                    file_id = property
+                        .text()
+                        .map(str::trim)
+                        .filter(|id| valid_file_id(id))
+                        .map(str::to_owned);
+                }
                 if tag.namespace() != Some("DAV:") {
                     continue;
                 }
@@ -968,31 +1215,19 @@ fn parse_listing(url: &Url, bytes: &[u8], children: bool) -> Result<Vec<Property
             }
         }
         let collection = types.context("DAV listing lacks a successful resourcetype property")?;
-        if path.len() == base.len() {
-            found_self = true;
-            if children {
-                ensure!(collection, "expected a DAV collection");
-                continue;
-            }
-        }
         let name = path.last().context("empty DAV href")?.clone();
-        let resource_url = if children {
-            url_path(url, [&name])
-        } else {
-            url.clone()
-        };
-        entries.push(Property {
-            url: resource_url,
-            name,
-            collection,
-            size,
-            modified,
-            etag,
-        });
+        entries.push((
+            path,
+            Property {
+                url: href,
+                name,
+                collection,
+                size,
+                modified,
+                etag,
+                file_id,
+            },
+        ));
     }
-    ensure!(
-        found_self,
-        "incomplete DAV listing: requested resource is missing"
-    );
     Ok(entries)
 }

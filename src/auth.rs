@@ -1,5 +1,5 @@
 use crate::{
-    config::{normalize_server, url_path},
+    config::{Storage, normalize_server, url_path},
     fsutil,
     model::Hash,
 };
@@ -180,14 +180,17 @@ pub fn logout(server: &Url) -> Result<()> {
     }
 }
 
-pub fn trust(
-    path: &Path,
-    identity: &str,
-    server: &Url,
-    directory: &str,
-    allow_prompt: bool,
-    explicit: bool,
-) -> Result<()> {
+pub fn trust(path: &Path, storage: &Storage, allow_prompt: bool, explicit: bool) -> Result<()> {
+    let Storage::Nextcloud {
+        server,
+        directory,
+        file_id,
+        ..
+    } = storage
+    else {
+        bail!("store trust is available for Nextcloud storage");
+    };
+    let identity = storage.identity();
     if fsutil::check_path(path)?.is_some() {
         let recorded = fsutil::read(path, 128 * 1024)?;
         if recorded == identity.as_bytes() {
@@ -199,7 +202,11 @@ pub fn trust(
             allow_prompt && io::stdin().is_terminal() && io::stderr().is_terminal(),
             "Nextcloud storage has not been trusted; review lode.ncl and pass --trust-store"
         );
-        eprint!("Trust Nextcloud {server} and folder {directory:?} for this project? [y/N] ");
+        let folder = match file_id {
+            Some(id) => format!("with file ID {id}"),
+            None => format!("{:?}", directory.as_deref().unwrap_or_default()),
+        };
+        eprint!("Trust Nextcloud {server} and folder {folder} for this project? [y/N] ");
         io::stderr().flush()?;
         let mut answer = String::new();
         io::stdin().read_line(&mut answer)?;

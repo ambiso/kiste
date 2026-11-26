@@ -69,7 +69,10 @@ fn add_root(
     }
     let config = Config::parse(config, options.allow_http)?;
     ensure!(
-        config.storage.identity() == workspace.config.storage.identity(),
+        workspace
+            .config
+            .storage
+            .retains_history_from(&config.storage),
         "retention root storage differs from lode.ncl"
     );
     roots

@@ -39,6 +39,7 @@ struct ServerState {
     locking: Locking,
     drop_delete_response: bool,
     corrupt_listing: bool,
+    rewrite_after_get: Option<(String, Vec<u8>)>,
     expired_request: Option<(PathBuf, Vec<u8>)>,
     intervening_add: bool,
     lock_count: usize,
@@ -126,7 +127,8 @@ impl ServerState {
     }
 
     fn list(&self, request: &Request) -> Response {
-        let mut body = String::from("<d:multistatus xmlns:d=\"DAV:\">");
+        let mut body =
+            String::from("<d:multistatus xmlns:d=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">");
         let target = &request.path;
         let depth_one = request.headers.get("depth").is_some_and(|v| v == "1");
         for (path, node) in &self.nodes {
@@ -147,10 +149,36 @@ impl ServerState {
                 None => ("<d:collection/>", String::new()),
             };
             let etag = self.etag(path);
-            body.push_str(&format!("<d:response><d:href>{path}</d:href><d:propstat><d:prop><d:resourcetype>{kind}</d:resourcetype>{length}<d:getlastmodified>{LAST_MODIFIED}</d:getlastmodified><d:getetag>{etag}</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"));
+            let id = node.etag;
+            body.push_str(&format!("<d:response><d:href>{path}</d:href><d:propstat><d:prop><d:resourcetype>{kind}</d:resourcetype>{length}<d:getlastmodified>{LAST_MODIFIED}</d:getlastmodified><d:getetag>{etag}</d:getetag><oc:fileid>{id}</oc:fileid></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"));
         }
         if self.corrupt_listing && depth_one {
             body.push_str("<d:response><d:href>/different-root</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response>");
+        }
+        body.push_str("</d:multistatus>");
+        (207, Vec::new(), body.into_bytes())
+    }
+
+    fn search(&self, request: &Request) -> Response {
+        assert_eq!(request.path, "/remote.php/dav/");
+        let xml = std::str::from_utf8(&request.body).unwrap();
+        let query = roxmltree::Document::parse(xml).unwrap();
+        let field = |name| {
+            query
+                .descendants()
+                .find(|node| node.has_tag_name(("DAV:", name)))
+                .unwrap()
+                .text()
+                .unwrap()
+        };
+        assert_eq!(field("href"), "/files/owner");
+        let id = field("literal").parse::<usize>().unwrap();
+        let mut body =
+            String::from("<d:multistatus xmlns:d=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">");
+        for (path, node) in &self.nodes {
+            if node.etag == id {
+                body.push_str(&format!("<d:response><d:href>{path}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><oc:fileid>{id}</oc:fileid></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"));
+            }
         }
         body.push_str("</d:multistatus>");
         (207, Vec::new(), body.into_bytes())
@@ -169,13 +197,27 @@ impl ServerState {
         let response = match request.method.as_str() {
             "GET" => {
                 if let Some(data) = self.nodes.get(target).and_then(|node| node.data.clone()) {
-                    (200, Vec::new(), data)
+                    let etag = self.etag(target);
+                    if !get("if-match").is_empty() && get("if-match") != etag {
+                        return Some(status(412));
+                    }
+                    if self
+                        .rewrite_after_get
+                        .as_ref()
+                        .is_some_and(|(path, _)| path == target)
+                    {
+                        assert_eq!(get("if-match"), etag);
+                        let (_, bytes) = self.rewrite_after_get.take().unwrap();
+                        self.insert(target, Some(bytes));
+                    }
+                    (200, vec![("ETag", etag)], data)
                 } else {
                     status(404)
                 }
             }
             "PROPFIND" if exists => self.list(&request),
             "PROPFIND" => status(404),
+            "SEARCH" => self.search(&request),
             "MKCOL" if exists => status(405),
             "MKCOL" => {
                 self.insert(target, None);
@@ -316,6 +358,7 @@ impl Server {
             locking,
             drop_delete_response: false,
             corrupt_listing: false,
+            rewrite_after_get: None,
             expired_request: None,
             intervening_add: false,
             lock_count: 0,
@@ -596,4 +639,122 @@ fn intervening_publication_requires_a_fresh_retention_scope() {
     assert!(!state.intervening_add);
     assert!(state.successful_deletes.is_empty());
     assert!(state.nodes.values().all(|node| node.token.is_none()));
+}
+
+#[test]
+fn pinned_nextcloud_folder_rejects_other_mounts_and_retains_legacy_history() {
+    let fixture = Fixture::new(Locking::Real);
+    fixture.add_and_remove_orphan();
+    let discovered = fixture.ok(&["folder-id"]);
+    let id = std::str::from_utf8(&discovered.stdout).unwrap().trim();
+    let config = fixture.root.join("lode.ncl");
+    let legacy = fs::read_to_string(&config).unwrap();
+    let pinned = legacy.replace(
+        "    directory =",
+        &format!("    file_id = \"{id}\",\n    directory ="),
+    );
+    fs::write(&config, &pinned).unwrap();
+    fixture.ok(&["verify", "--remote"]);
+    fixture.ok(&["--directory", "Shared assets", "verify", "--remote"]);
+    fixture
+        .server
+        .state
+        .lock()
+        .unwrap()
+        .insert("/remote.php/dav/files/owner/Other", None);
+    let wrong_mount = fixture.lode(&["--directory", "Other", "verify", "--remote"]);
+    assert!(!wrong_mount.status.success());
+    assert!(String::from_utf8_lossy(&wrong_mount.stderr).contains("does not match file_id"));
+
+    let output = fixture.gc(&[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let state = fixture.server.state.lock().unwrap();
+    assert_eq!(state.successful_deletes.len(), 2);
+    assert_eq!(state.guarded_deletes, 2);
+}
+
+#[test]
+fn enrolls_existing_nextcloud_files_and_syncs_from_published_objects() {
+    let fixture = Fixture::new(Locking::Real);
+    let folder = format!("{ROOT}/Legacy%20Packs");
+    let archive = format!("{folder}/map%20pack.zip");
+    let raw = b"PK\x03\x04fixture archive";
+    {
+        let mut server = fixture.server.state.lock().unwrap();
+        server.insert(&folder, None);
+        server.insert(&archive, Some(raw.to_vec()));
+        server.insert(&format!("{ROOT}/empty.txt"), Some(Vec::new()));
+    }
+    fixture.ok(&["enroll"]);
+    let lock = fs::read(fixture.root.join("lode.lock")).unwrap();
+    assert!(
+        !fixture
+            .root
+            .join("assets/Legacy Packs/map pack.zip")
+            .exists()
+    );
+    fixture.ok(&["enroll"]);
+    assert_eq!(fs::read(fixture.root.join("lode.lock")).unwrap(), lock);
+
+    fixture.ok(&["enroll", "Legacy Packs", "--into", "assets/copy"]);
+    {
+        let mut server = fixture.server.state.lock().unwrap();
+        assert_eq!(server.nodes[&archive].data.as_deref(), Some(raw.as_slice()));
+        assert!(server.nodes.values().all(|node| node.token.is_none()));
+        server.nodes.remove(&archive);
+        server.nodes.remove(&format!("{ROOT}/empty.txt"));
+    }
+    fixture.ok(&["gc", "--local", "--execute"]);
+    fixture.ok(&["sync"]);
+    assert_eq!(
+        fs::read(fixture.root.join("assets/Legacy Packs/map pack.zip")).unwrap(),
+        raw
+    );
+    assert_eq!(
+        fs::read(fixture.root.join("assets/copy/map pack.zip")).unwrap(),
+        raw
+    );
+    assert!(
+        fs::read(fixture.root.join("assets/empty.txt"))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!fixture.root.join("assets/objects").exists());
+}
+
+#[test]
+fn enrollment_refuses_changes_to_the_source_or_conflicts_with_the_lockfile() {
+    let fixture = Fixture::new(Locking::Real);
+    let file = format!("{ROOT}/map.zip");
+    let lockfile = fixture.root.join("lode.lock");
+    let empty_lock = fs::read(&lockfile).unwrap();
+    {
+        let mut server = fixture.server.state.lock().unwrap();
+        server.insert(&file, Some(b"original map".to_vec()));
+        server.rewrite_after_get = Some((file.clone(), b"revised map".to_vec()));
+    }
+    let output = fixture.lode(&["enroll"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("source directory changed"));
+    assert_eq!(fs::read(&lockfile).unwrap(), empty_lock);
+
+    fixture.ok(&["enroll"]);
+    let enrolled_lock = fs::read(&lockfile).unwrap();
+    fixture
+        .server
+        .state
+        .lock()
+        .unwrap()
+        .insert(&file, Some(b"different map".to_vec()));
+    let output = fixture.lode(&["enroll"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("already recorded with different content")
+    );
+    assert_eq!(fs::read(&lockfile).unwrap(), enrolled_lock);
+    assert!(!fixture.root.join("assets/map.zip").exists());
 }

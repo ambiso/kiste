@@ -11,15 +11,16 @@
   storage = {
     type = 'nextcloud,
     server = "https://cloud.example.org/nextcloud",
-    directory = "GameAssets",
-    id = "my-game-assets",
+    file_id = "12345",
   },
   chunking = { min = "1 MiB", avg = "4 MiB", max = "16 MiB" },
   compression = 'zstd,
 }
 ```
 
-`storage.id` is optional. `directory` is relative to the account’s Nextcloud DAV files root. `--directory` lets each account supply their own share mount spelling. `compression` accepts `'zstd` or `'none`. Chunk sizes accept integer bytes or a string using `B`, `KiB`, or `MiB`. FastCDC v2020 permits a minimum of 64 B to 1 MiB, average of 256 B to 4 MiB, and maximum of 1 KiB to 16 MiB, with min ≤ avg ≤ max.
+Nextcloud storage requires `file_id` or `directory`. The `file_id` is Nextcloud’s numeric `oc:fileid` expressed as a decimal string. The server URL and file ID identify the store across account-specific mount paths. In a path-based configuration, `directory` is relative to the account’s Nextcloud Files root. When both fields are present, `directory` identifies path-based history for remote GC. `--directory` supplies an account-specific path, which Lode verifies against `file_id` when configured. The optional `storage.id` remains a project-defined label that can distinguish otherwise identical store configurations.
+
+`compression` accepts `'zstd` or `'none`. Chunk sizes accept integer bytes or a string using `B`, `KiB`, or `MiB`. FastCDC v2020 permits a minimum of 64 B to 1 MiB, average of 256 B to 4 MiB, and maximum of 1 KiB to 16 MiB, with min ≤ avg ≤ max.
 
 For a local filesystem store, set `storage = { type = 'local, directory = "/absolute/path" }` or use `lode init local PATH`. Create the directory before initializing. Use a separate directory from the project. Local storage shares the object format and coordinates writers and maintenance through an OS file lock. Use it on filesystems that provide reliable file locking.
 

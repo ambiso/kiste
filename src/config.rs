@@ -36,7 +36,8 @@ pub struct Config {
 pub enum Storage {
     Nextcloud {
         server: Url,
-        directory: String,
+        directory: Option<String>,
+        file_id: Option<String>,
         id: Option<String>,
     },
     Local {
@@ -51,11 +52,18 @@ impl Storage {
             Self::Nextcloud {
                 server,
                 directory,
+                file_id,
                 id,
-            } => format!(
-                "nextcloud\0{server}\0{directory}\0{}",
-                id.as_deref().unwrap_or_default()
-            ),
+            } => {
+                let id = id.as_deref().unwrap_or_default();
+                match file_id {
+                    Some(file_id) => format!("nextcloud-file-id\0{server}\0{file_id}\0{id}"),
+                    None => format!(
+                        "nextcloud\0{server}\0{}\0{id}",
+                        directory.as_deref().unwrap_or_default()
+                    ),
+                }
+            }
             Self::Local { directory, id } => format!(
                 "local\0{}\0{}",
                 directory.display(),
@@ -68,12 +76,25 @@ impl Storage {
         match self {
             Self::Nextcloud { directory, .. } => {
                 portable(value)?;
-                *directory = value.to_owned();
+                *directory = Some(value.to_owned());
                 Ok(())
             }
             Self::Local { .. } => bail!("--directory is available for Nextcloud share mounts"),
         }
     }
+
+    pub fn retains_history_from(&self, historical: &Self) -> bool {
+        self.identity() == historical.identity()
+            || matches!((self, historical), (
+                Self::Nextcloud { server, directory: Some(path), file_id: Some(_), id },
+                Self::Nextcloud { server: old_server, directory: Some(old_path), file_id: None, id: old_id },
+            ) if server == old_server && path == old_path && id == old_id)
+    }
+}
+
+pub fn valid_file_id(id: &str) -> bool {
+    id.parse::<i64>()
+        .is_ok_and(|number| number > 0 && number.to_string() == id)
 }
 
 #[derive(Clone, Deserialize)]
@@ -265,10 +286,20 @@ impl Config {
             Storage::Nextcloud {
                 server,
                 directory,
+                file_id,
                 id,
             } => {
                 normalize_server(server, allow_http)?;
-                portable(directory)?;
+                ensure!(
+                    directory.is_some() || file_id.is_some(),
+                    "Nextcloud storage requires directory or file_id"
+                );
+                if let Some(directory) = directory {
+                    portable(directory)?;
+                }
+                if let Some(file_id) = file_id {
+                    ensure!(valid_file_id(file_id), "invalid Nextcloud file_id");
+                }
                 id
             }
             Storage::Local { directory, id } => {
