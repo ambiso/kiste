@@ -1,6 +1,9 @@
 use crate::{
     config::{CONFIG_LIMIT, Config, Storage},
-    content::{Content, push_file, save_file, snapshot, snapshot_stream, verify_remote},
+    content::{
+        Content, push_file, save_file, snapshot, snapshot_stream, verify_published_file,
+        verify_remote,
+    },
     model::{
         CONFIG, Files, Hash, LOCK_LIMIT, LOCKFILE, beneath, component, fold, lock_bytes,
         parse_lock, portable, reserved_project_path,
@@ -17,7 +20,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -322,31 +328,73 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn push(&self, remote: &dyn Store, quiet: bool) -> Result<()> {
+    pub fn push(
+        &self,
+        remote: &dyn Store,
+        jobs: u8,
+        interrupted: &AtomicBool,
+        quiet: bool,
+    ) -> Result<()> {
+        let check_active = || {
+            ensure!(!interrupted.load(Ordering::Relaxed), "push interrupted");
+            Ok(())
+        };
+        check_active()?;
         self.check_revision()?;
         let lease = remote.lock()?;
-        remote.begin_publish(lease.as_deref())?;
-        let mut pushed = BTreeSet::new();
-        for (path, &hash) in &self.desired {
-            if pushed.insert(hash) {
-                self.check_revision()?;
-                push_file(
-                    hash,
-                    path,
-                    remote,
-                    &self.state.cache,
-                    lease.as_deref(),
-                    quiet,
-                )
-                .with_context(|| format!("push locked asset {path:?}"))?;
-                self.state.cache.acknowledge_push(hash)?;
+        let guard = lease.as_deref();
+        let cache = &self.state.cache;
+        let result = (|| {
+            check_active()?;
+            remote.begin_publish(guard)?;
+            let check_lease = || {
+                check_active()?;
+                guard.map_or(Ok(()), Lease::check)
+            };
+            let tick = || {
+                check_lease()?;
+                self.check_revision()
+            };
+            let mut unique = BTreeSet::new();
+            let files: Vec<_> = self
+                .desired
+                .iter()
+                .filter_map(|(path, &hash)| unique.insert(hash).then_some((path.as_str(), hash)))
+                .collect();
+            let mut missing = BTreeMap::new();
+            transfers::parallel(
+                jobs,
+                files.into_iter(),
+                |(path, hash), cancelled| {
+                    let check = || {
+                        ensure!(!cancelled.load(Ordering::Relaxed), "verification cancelled");
+                        check_lease()
+                    };
+                    let present =
+                        verify_published_file(hash, path, remote, cache, &check, quiet)
+                            .with_context(|| format!("verify locked asset {path:?} in storage"))?;
+                    Ok((path, hash, present))
+                },
+                |(path, hash, present)| {
+                    if present {
+                        cache.acknowledge_push(hash)?;
+                    } else {
+                        missing.insert(path, hash);
+                    }
+                    Ok(())
+                },
+                tick,
+            )?;
+            for (path, hash) in missing {
+                tick()?;
+                push_file(hash, path, remote, cache, guard, &check_lease, quiet)
+                    .with_context(|| format!("push locked asset {path:?}"))?;
+                cache.acknowledge_push(hash)?;
             }
-        }
-        self.check_revision()?;
-        if let Some(guard) = lease.as_deref() {
-            guard.check()?;
-        }
+            tick()
+        })();
         release_publication_lock(lease);
+        result?;
         if !quiet {
             eprintln!("Verified {} files in storage.", self.desired.len());
         }

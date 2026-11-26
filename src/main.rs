@@ -110,7 +110,10 @@ enum Action {
         to_remote: bool,
     },
     /// Publish the files pinned by the current kiste.lock.
-    Push,
+    Push {
+        #[arg(short = 'j', long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=16), help = "Maximum number of concurrent file verifications")]
+        jobs: u8,
+    },
     /// Record existing files from a WebDAV collection in kiste.lock.
     Enroll {
         #[arg(
@@ -498,8 +501,27 @@ fn run(cli: Cli) -> Result<()> {
             to_remote.then(remote).transpose()?,
             cli.quiet,
         ),
-        Action::Push if workspace.desired.is_empty() => Ok(()),
-        Action::Push => workspace.push(remote()?, cli.quiet),
+        Action::Push { .. } if workspace.desired.is_empty() => Ok(()),
+        Action::Push { jobs } => {
+            use std::sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            };
+            let interrupted = Arc::new(AtomicBool::new(false));
+            let on_interrupt = interrupted.clone();
+            ctrlc::set_handler(move || {
+                if on_interrupt.swap(true, Ordering::Relaxed) {
+                    std::process::exit(130);
+                }
+            })
+            .context("install Ctrl-C handler")?;
+            let result =
+                remote().and_then(|remote| workspace.push(remote, *jobs, &interrupted, cli.quiet));
+            if result.is_err() && interrupted.load(Ordering::Relaxed) {
+                return Err(PushInterrupted.into());
+            }
+            result
+        }
         Action::Enroll {
             source,
             into,
@@ -545,6 +567,17 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
+#[derive(Debug)]
+struct PushInterrupted;
+
+impl std::fmt::Display for PushInterrupted {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("push interrupted; rerun kiste push to resume")
+    }
+}
+
+impl std::error::Error for PushInterrupted {}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let filter = if cli.quiet {
@@ -559,7 +592,11 @@ fn main() -> ExitCode {
         .init();
     if let Err(err) = run(cli) {
         eprintln!("kiste: {err:#}");
-        ExitCode::FAILURE
+        if err.is::<PushInterrupted>() {
+            ExitCode::from(130)
+        } else {
+            ExitCode::FAILURE
+        }
     } else {
         ExitCode::SUCCESS
     }

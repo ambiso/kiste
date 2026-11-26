@@ -576,31 +576,43 @@ pub fn save_file(
     )
 }
 
+pub fn verify_published_file(
+    hash: Hash,
+    path: &str,
+    store: &dyn Store,
+    cache: &Cache,
+    tick: &dyn Fn() -> Result<()>,
+    quiet: bool,
+) -> Result<bool> {
+    tick()?;
+    let key = object(Kind::File, hash);
+    let Some(existing) = store.get(key)? else {
+        return Ok(false);
+    };
+    let progress = Upload::new(path, Descriptor::parse(&existing)?.size, quiet);
+    progress.phase("Verifying");
+    verify_remote(
+        store,
+        hash,
+        Some(&existing),
+        Some(cache),
+        tick,
+        Some(&progress),
+    )?;
+    Ok(true)
+}
+
 pub fn push_file(
     hash: Hash,
     path: &str,
     store: &dyn Store,
     cache: &Cache,
     lease: Option<&dyn Lease>,
+    tick: &dyn Fn() -> Result<()>,
     quiet: bool,
 ) -> Result<()> {
-    let tick = || lease.map_or(Ok(()), Lease::check);
     tick()?;
     let key = object(Kind::File, hash);
-    if let Some(existing) = store.get(key)? {
-        let progress = Upload::new(path, Descriptor::parse(&existing)?.size, quiet);
-        progress.phase("Verifying");
-        verify_remote(
-            store,
-            hash,
-            Some(&existing),
-            Some(cache),
-            &tick,
-            Some(&progress),
-        )?;
-        return Ok(());
-    }
-
     let encoded = cache.require(key).with_context(|| {
         format!("cannot push {path:?}; restore the locked bytes and run kiste add again")
     })?;
@@ -618,7 +630,7 @@ pub fn push_file(
         },
         std::io::sink(),
     )?;
-    store_descriptor(hash, &encoded, Some(store), cache, lease, &progress, &tick)
+    store_descriptor(hash, &encoded, Some(store), cache, lease, &progress, tick)
 }
 
 #[cfg(test)]

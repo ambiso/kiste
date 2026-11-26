@@ -4,7 +4,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -34,6 +34,12 @@ struct Resource {
     token: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferProbe {
+    StagedPut,
+    ChunkGet,
+}
+
 struct ServerState {
     nodes: BTreeMap<String, Resource>,
     root: &'static str,
@@ -43,8 +49,8 @@ struct ServerState {
     corrupt_listing: bool,
     reject_chunk_get: bool,
     truncate_get: Option<(String, usize)>,
-    hold_first_staged_put: bool,
-    overlapping_staged_puts: bool,
+    hold_first: Option<TransferProbe>,
+    overlapping_transfers: bool,
     reject_move_once: bool,
     locked_move_source: Option<String>,
     rewrite_after_get: Option<(String, Vec<u8>)>,
@@ -406,8 +412,8 @@ impl Server {
             corrupt_listing: false,
             reject_chunk_get: false,
             truncate_get: None,
-            hold_first_staged_put: false,
-            overlapping_staged_puts: false,
+            hold_first: None,
+            overlapping_transfers: false,
             reject_move_once: false,
             locked_move_source: None,
             rewrite_after_get: None,
@@ -424,13 +430,13 @@ impl Server {
         let server_state = state.clone();
         let server_stop = stop.clone();
         let thread = thread::spawn(move || {
-            let mut pending: Option<(TcpStream, Response, Instant)> = None;
+            let mut pending: Option<(TcpStream, Response, Instant, TransferProbe)> = None;
             while !server_stop.load(Ordering::Relaxed) {
                 if pending
                     .as_ref()
-                    .is_some_and(|(_, _, since)| since.elapsed() > Duration::from_secs(3))
+                    .is_some_and(|(_, _, since, _)| since.elapsed() > Duration::from_secs(3))
                 {
-                    let (stream, response, _) = pending.take().unwrap();
+                    let (stream, response, _, _) = pending.take().unwrap();
                     send_response(stream, response, false);
                 }
                 let mut stream = match listener.accept() {
@@ -458,20 +464,32 @@ impl Server {
                                 false
                             }
                         });
-                let staged_put =
-                    request.method == "PUT" && request.path.contains("/objects/kiste-v1/tmp/");
-                let hold = staged_put && std::mem::take(&mut state.hold_first_staged_put);
+                let probe = match request.method.as_str() {
+                    "PUT" if request.path.contains("/objects/kiste-v1/tmp/") => {
+                        Some(TransferProbe::StagedPut)
+                    }
+                    "GET" if request.path.contains("/objects/kiste-v1/chunks/") => {
+                        Some(TransferProbe::ChunkGet)
+                    }
+                    _ => None,
+                };
+                let hold = probe.filter(|probe| state.hold_first == Some(*probe));
+                if hold.is_some() {
+                    state.hold_first = None;
+                }
                 let response = state.respond(request);
-                let overlap = staged_put && pending.is_some();
-                state.overlapping_staged_puts |= overlap;
+                let overlap = pending
+                    .as_ref()
+                    .is_some_and(|(_, _, _, held)| probe == Some(*held));
+                state.overlapping_transfers |= overlap;
                 drop(state);
                 if overlap {
-                    let (stream, response, _) = pending.take().unwrap();
+                    let (stream, response, _, _) = pending.take().unwrap();
                     send_response(stream, response, false);
                 }
                 if let Some(response) = response {
-                    if hold {
-                        pending = Some((stream, response, Instant::now()));
+                    if let Some(hold) = hold {
+                        pending = Some((stream, response, Instant::now(), hold));
                     } else {
                         send_response(stream, response, truncate);
                     }
@@ -555,7 +573,7 @@ impl Fixture {
         cmd
     }
 
-    fn kiste(&self, args: &[&str]) -> Output {
+    fn start(&self, args: &[&str]) -> Child {
         let mut child = self
             .command()
             .arg("--credentials-stdin")
@@ -574,7 +592,11 @@ impl Fixture {
         };
         // Local commands can exit without reading stdin.
         let _ = serde_json::to_writer(child.stdin.take().unwrap(), &credentials);
-        child.wait_with_output().unwrap()
+        child
+    }
+
+    fn kiste(&self, args: &[&str]) -> Output {
+        self.start(args).wait_with_output().unwrap()
     }
 
     fn ok(&self, args: &[&str]) -> Output {
@@ -946,6 +968,72 @@ fn du_reports_unpublished_files_without_credentials() {
 }
 
 #[test]
+fn push_verifies_saved_files_in_parallel() {
+    let fixture = Fixture::new(Locking::Real);
+    fs::write(fixture.root.join("assets/a"), b"first asset").unwrap();
+    fs::write(fixture.root.join("assets/b"), b"another asset").unwrap();
+    fixture.ok(&["add", "--to-remote", "assets"]);
+    let lockfile = fixture.root.join("kiste.lock");
+    let pinned = fs::read(&lockfile).unwrap();
+    fixture.server.state.lock().unwrap().hold_first = Some(TransferProbe::ChunkGet);
+
+    fixture.ok(&["push", "--jobs", "2"]);
+
+    let server = fixture.server.state.lock().unwrap();
+    assert!(server.overlapping_transfers);
+    assert!(server.nodes.values().all(|node| node.token.is_none()));
+    assert_eq!(fs::read(lockfile).unwrap(), pinned);
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_during_push_releases_the_store_lock() {
+    let fixture = Fixture::new(Locking::Real);
+    fs::write(fixture.root.join("assets/map"), b"recorded asset").unwrap();
+    fixture.ok(&["add", "--to-remote", "assets"]);
+    let lockfile = fixture.root.join("kiste.lock");
+    let pinned = fs::read(&lockfile).unwrap();
+    fixture.server.state.lock().unwrap().hold_first = Some(TransferProbe::ChunkGet);
+    let child = fixture.start(&["push"]);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fixture.server.state.lock().unwrap().hold_first.is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "push never started reading chunks"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        Command::new("sh")
+            .args(["-c", "kill -INT \"$1\"", "kill", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(130),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("push interrupted"));
+    assert_eq!(fs::read(lockfile).unwrap(), pinned);
+    assert!(
+        fixture
+            .server
+            .state
+            .lock()
+            .unwrap()
+            .nodes
+            .values()
+            .all(|node| node.token.is_none())
+    );
+    fixture.ok(&["push"]);
+}
+
+#[test]
 fn push_retries_a_locked_move_using_the_same_staging_object() {
     let fixture = Fixture::new(Locking::Real);
     let path = fixture.root.join("assets/map");
@@ -1149,13 +1237,13 @@ fn enrollment_saves_independent_files_in_parallel_under_the_store_lock() {
         for (path, bytes) in originals {
             server.insert(&format!("{ROOT}/{path}"), Some(bytes.to_vec()));
         }
-        server.hold_first_staged_put = true;
+        server.hold_first = Some(TransferProbe::StagedPut);
     }
 
     fixture.ok(&["enroll", "--jobs", "2"]);
     {
         let server = fixture.server.state.lock().unwrap();
-        assert!(server.overlapping_staged_puts);
+        assert!(server.overlapping_transfers);
         assert!(server.refresh_count > 0);
         assert!(server.nodes.values().all(|node| node.token.is_none()));
         for (path, bytes) in originals {

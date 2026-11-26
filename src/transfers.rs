@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, ensure};
+use console::{Term, measure_text_width, truncate_str};
 use indicatif::{HumanBytes, MultiProgress, ProgressBar, ProgressStyle};
 use std::{
+    borrow::Cow,
     cell::Cell,
     io::{self, IsTerminal, Read, Write},
     sync::{
@@ -53,20 +55,58 @@ fn style(template: &str) -> ProgressStyle {
         .progress_chars("━╸─")
 }
 
+fn file_label(path: &str, width: usize) -> Cow<'_, str> {
+    if measure_text_width(path) <= width {
+        return Cow::Borrowed(path);
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if measure_text_width(name) <= width {
+        let mut suffix = name;
+        for (index, _) in path.rmatch_indices('/') {
+            let candidate = &path[index + 1..];
+            if measure_text_width(candidate) + 2 > width {
+                break;
+            }
+            suffix = candidate;
+        }
+        if measure_text_width(suffix) + 2 <= width {
+            return Cow::Owned(format!("…/{suffix}"));
+        }
+        return Cow::Borrowed(suffix);
+    }
+
+    // Keep the beginning of a long basename and its suffix, including the extension.
+    let mut suffix = "";
+    for (index, _) in name.char_indices().rev() {
+        let candidate = &name[index..];
+        if measure_text_width(candidate) > width / 2 {
+            break;
+        }
+        suffix = candidate;
+    }
+    let prefix = truncate_str(name, width - measure_text_width(suffix), "…");
+    Cow::Owned(format!("{prefix}{suffix}"))
+}
+
 fn add_file_bar(
     name: &str,
     size: u64,
     before: Option<&ProgressBar>,
     downloading: bool,
 ) -> ProgressBar {
-    let style = if downloading {
-        style("{prefix:11} {msg:32!} [{wide_bar:.cyan/dim}] {bytes}/{total_bytes} {bytes_per_sec}")
+    let columns = usize::from(Term::stderr().size().1);
+    let label_width = columns.saturating_sub(58).clamp(12, 64);
+    let stats = if downloading {
+        "{bytes}/{total_bytes} {bytes_per_sec}"
     } else {
-        style("{prefix:11} {msg:32!} [{wide_bar:.cyan/dim}] {bytes}/{total_bytes} raw")
+        "{bytes}/{total_bytes} raw"
     };
+    let style = style(&format!(
+        "{{prefix:11}} {{msg:{label_width}!}} [{{wide_bar:.cyan/dim}}] {stats}"
+    ));
     let row = ProgressBar::hidden()
         .with_style(style)
-        .with_message(name.to_owned())
+        .with_message(file_label(name, label_width).into_owned())
         .with_prefix(if downloading {
             "Downloading"
         } else {
@@ -419,7 +459,7 @@ pub fn parallel<T: Send, R: Send>(
     tick: impl Fn() -> Result<()>,
 ) -> Result<()> {
     let workers = items.len().min(usize::from(jobs));
-    let span = tracing::debug_span!("download_batch", workers);
+    let span = tracing::debug_span!("transfer_batch", workers);
     let _guard = span.enter();
     let items = Mutex::new(items);
     let cancelled = AtomicBool::new(false);
@@ -431,7 +471,7 @@ pub fn parallel<T: Send, R: Send>(
             scope.spawn(move || {
                 let _guard = span.enter();
                 while !cancelled.load(Ordering::Relaxed) {
-                    let item = items.lock().expect("download queue lock poisoned").next();
+                    let item = items.lock().expect("transfer queue lock poisoned").next();
                     let Some(item) = item else { break };
                     let result = worker(item, cancelled);
                     let failed = result.is_err();
@@ -452,6 +492,29 @@ pub fn parallel<T: Send, R: Send>(
         })();
         cancelled.store(true, Ordering::Relaxed);
         drop(rx);
-        result.context("download batch")
+        result.context("transfer batch")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_labels_shorten_directories_before_the_filename() {
+        assert_eq!(file_label("maps/floor.png", 20), "maps/floor.png");
+        assert_eq!(
+            file_label("assets/forest/textures/rock.png", 12),
+            "…/rock.png"
+        );
+        assert_eq!(
+            file_label("assets/forest/textures/岩石.png", 12),
+            "…/岩石.png"
+        );
+        let label = file_label("assets/Poliigon_RockGrey009_6K.jpg", 20);
+        assert!(label.starts_with("Poliigon"));
+        assert!(label.ends_with("_6K.jpg"));
+        assert!(label.contains('…'));
+        assert!(measure_text_width(&label) <= 20);
+    }
 }
