@@ -395,7 +395,7 @@ fn run(cli: Cli) -> Result<()> {
             auth::trust(&trust_path, &effective, true, cli.trust_store)?;
             auth::login(server, cli.allow_local_http, &auth::client()?)?;
             if !cli.quiet {
-                println!("Saved the Nextcloud app credential in the system vault.");
+                println!("Saved the Nextcloud app credential.");
             }
             Ok(())
         }

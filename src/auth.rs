@@ -18,6 +18,9 @@ use std::{
 };
 use url::Url;
 
+#[cfg(unix)]
+mod credential_file;
+
 const LOGIN_LIMIT: usize = 64 * 1024;
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -147,35 +150,82 @@ impl Credentials {
     }
 }
 
-fn entry(server: &Url) -> Result<keyring::Entry> {
-    Ok(keyring::Entry::new(
-        "lode-nextcloud",
-        &Hash::bytes(server.as_str().as_bytes()).to_string(),
-    )?)
+fn account(server: &Url) -> String {
+    Hash::bytes(server.as_str().as_bytes()).to_string()
+}
+
+fn entry(account: &str) -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new("lode-nextcloud", account)
+}
+
+#[cfg(unix)]
+fn vault_unavailable(error: &keyring::Error) -> bool {
+    matches!(
+        error,
+        keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)
+    )
+}
+
+fn decode_stored(bytes: &[u8], server: &Url, allow_http: bool) -> Result<Credentials> {
+    let mut creds: Credentials = serde_json::from_slice(bytes)
+        .map_err(|_| anyhow::anyhow!("invalid saved Nextcloud credentials"))?;
+    creds.validate(server, allow_http)?;
+    ensure!(
+        creds.uid.is_some(),
+        "replace the incomplete saved credential with lode login"
+    );
+    Ok(creds)
 }
 
 pub fn stored(server: &Url, allow_http: bool) -> Result<Option<Credentials>> {
-    match entry(server)?.get_password() {
-        Ok(value) => {
-            let mut creds: Credentials = serde_json::from_str(&value)
-                .map_err(|_| anyhow::anyhow!("invalid credentials in the system vault"))?;
-            creds.validate(server, allow_http)?;
-            ensure!(
-                creds.uid.is_some(),
-                "replace the incomplete system vault entry with lode login"
-            );
-            Ok(Some(creds))
-        }
+    let account = account(server);
+    // A fallback file can contain a newer login than an inaccessible vault entry.
+    #[cfg(unix)]
+    if let Some(bytes) = credential_file::load(&account)? {
+        return decode_stored(&bytes, server, allow_http).map(Some);
+    }
+    match entry(&account).and_then(|entry| entry.get_password()) {
+        Ok(value) => decode_stored(value.as_bytes(), server, allow_http).map(Some),
         Err(keyring::Error::NoEntry) => Ok(None),
+        #[cfg(unix)]
+        Err(error) if vault_unavailable(&error) => Ok(None),
         Err(_) => {
-            bail!("cannot read the system credential vault; unlock it or use --credentials-stdin")
+            bail!("cannot read the system credential vault; use lode login or --credentials-stdin")
         }
     }
 }
 
+fn save(creds: &Credentials) -> Result<()> {
+    let account = account(&creds.server);
+    let encoded = serde_json::to_string(creds)?;
+    ensure!(
+        encoded.len() <= LOGIN_LIMIT,
+        "saved credentials are too large"
+    );
+    match entry(&account).and_then(|entry| entry.set_password(&encoded)) {
+        Ok(()) => {
+            #[cfg(unix)]
+            credential_file::remove(&account)?;
+            Ok(())
+        }
+        #[cfg(unix)]
+        Err(error) if vault_unavailable(&error) => {
+            credential_file::save(&account, encoded.as_bytes())
+        }
+        Err(_) => bail!(
+            "cannot save to the system credential vault; unlock it or use --credentials-stdin"
+        ),
+    }
+}
+
 pub fn logout(server: &Url) -> Result<()> {
-    match entry(server)?.delete_credential() {
+    let account = account(server);
+    #[cfg(unix)]
+    credential_file::remove(&account)?;
+    match entry(&account).and_then(|entry| entry.delete_credential()) {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        #[cfg(unix)]
+        Err(error) if vault_unavailable(&error) => Ok(()),
         Err(_) => bail!("could not remove the credential from the system vault"),
     }
 }
@@ -282,8 +332,7 @@ pub fn login(server: &Url, allow_http: bool, client: &Client) -> Result<Credenti
                 let mut creds: Credentials = json(response, "Nextcloud credentials")?;
                 creds.validate(server, allow_http)?;
                 creds.resolve_uid(client, allow_http)?;
-                let encoded = serde_json::to_string(&creds)?;
-                entry(server)?.set_password(&encoded).map_err(|_| anyhow::anyhow!("cannot save to the system credential vault; unlock it or use --credentials-stdin"))?;
+                save(&creds)?;
                 return Ok(creds);
             }
             StatusCode::NOT_FOUND => interval = Duration::from_secs(2),

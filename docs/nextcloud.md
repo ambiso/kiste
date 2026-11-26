@@ -2,7 +2,9 @@
 
 Use a dedicated shared folder. Give readers permission to download, editors permission to create and move objects, and the maintenance account permission to lock and delete them.
 
-Lode uses Nextcloud Login Flow v2 for browser login and the authenticated OCS user endpoint to resolve the DAV user ID. It stores an app password in Windows Credential Manager or Linux Secret Service. The app password represents the account, so a dedicated service account is useful for CI. `lode logout` erases the local credential. Revoke the app password in Nextcloud to invalidate it on the server. HTTPS certificate verification uses the OS trust roots. Install an internal CA in the OS trust store if your server uses one.
+Lode uses Nextcloud Login Flow v2 for browser login and the authenticated OCS user endpoint to resolve the DAV user ID. It prefers the OS credential vault when saving an app password. On Unix, if the vault is unavailable, Lode automatically saves the credential in a private `0600` JSON file in its per-user data directory. On Linux this is `${XDG_DATA_HOME:-$HOME/.local/share}/lode/credentials/`. The file contains a plaintext app password and takes precedence until the next login saved in the vault. `lode logout` erases the file and clears the vault entry when the vault is accessible. Revoke the app password in Nextcloud to invalidate it there.
+
+HTTPS certificate verification uses the OS trust roots. Install an internal CA in the OS trust store if your server uses one.
 
 For CI, pass `--non-interactive --credentials-stdin` and pipe a JSON object from your CI secret provider. The fields are `server`, `loginName`, `appPassword`, and optionally `uid`. `--trust-store` records your approval of the configured instance and folder for this workspace. Review those values before enabling it. Automatic credential forwarding across redirects is disabled.
 

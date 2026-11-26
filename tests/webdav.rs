@@ -451,19 +451,21 @@ impl Fixture {
         fixture
     }
 
-    fn lode(&self, args: &[&str]) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_lode"))
-            .current_dir(&self.root)
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_lode"));
+        cmd.current_dir(&self.root)
             .env("XDG_CACHE_HOME", self.state.join("cache"))
             .env("XDG_DATA_HOME", self.state.join("data"))
             .env("LOCALAPPDATA", &self.state)
             .env("APPDATA", &self.state)
-            .args([
-                "--allow-local-http",
-                "--non-interactive",
-                "--trust-store",
-                "--credentials-stdin",
-            ])
+            .args(["--allow-local-http", "--non-interactive", "--trust-store"]);
+        cmd
+    }
+
+    fn lode(&self, args: &[&str]) -> Output {
+        let mut child = self
+            .command()
+            .arg("--credentials-stdin")
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -675,6 +677,53 @@ fn pinned_nextcloud_folder_rejects_other_mounts_and_retains_legacy_history() {
     let state = fixture.server.state.lock().unwrap();
     assert_eq!(state.successful_deletes.len(), 2);
     assert_eq!(state.guarded_deletes, 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn uses_and_removes_a_private_credential_file_without_a_vault() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new(Locking::Real);
+    let directory = fixture.state.join("data/lode/credentials");
+    let server = format!("{}/", fixture.server.url);
+    let path = directory.join(hex::encode(Sha256::digest(server.as_bytes())));
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let credential = serde_json::json!({
+        "server": server, "loginName": "owner", "appPassword": "fixture-only", "uid": "owner",
+    });
+    fs::write(&path, serde_json::to_vec(&credential).unwrap()).unwrap();
+    let run = |command| {
+        fixture
+            .command()
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null/no-bus")
+            .arg(command)
+            .output()
+            .unwrap()
+    };
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let exposed = run("folder-id");
+    assert!(!exposed.status.success());
+    assert!(
+        String::from_utf8_lossy(&exposed.stderr).contains("expected a private credential file")
+    );
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let authenticated = run("folder-id");
+    assert!(
+        authenticated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&authenticated.stderr)
+    );
+    assert_eq!(authenticated.stdout, b"1\n");
+    assert!(run("logout").status.success());
+    assert!(!path.exists());
+
+    let logged_out = run("folder-id");
+    assert!(!logged_out.status.success());
+    assert!(String::from_utf8_lossy(&logged_out.stderr).contains("no Nextcloud credential"));
 }
 
 #[test]
