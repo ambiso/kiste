@@ -300,7 +300,7 @@ fn plan(
             }),
             "retained file descriptor {hash} missing from the object listing"
         );
-        let descriptor = verify_remote(store, *hash, None, None, tick)?;
+        let descriptor = verify_remote(store, *hash, None, None, tick, None)?;
         for chunk in descriptor.chunks {
             ensure!(
                 listed.contains(&Object {

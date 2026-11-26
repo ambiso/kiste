@@ -100,6 +100,7 @@ pub trait Store: Sync {
         bytes: &[u8],
         guard: Option<&dyn Lease>,
         progress: &Upload<'_>,
+        raw_size: u64,
     ) -> Result<bool>;
 
     fn lock(&self) -> Result<Option<Box<dyn Lease + '_>>>;

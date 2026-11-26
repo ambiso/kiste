@@ -4,8 +4,8 @@ use std::{
     cell::Cell,
     io::{self, IsTerminal, Read, Write},
     sync::{
-        LazyLock, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        LazyLock, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -53,6 +53,39 @@ fn style(template: &str) -> ProgressStyle {
         .progress_chars("━╸─")
 }
 
+fn add_file_bar(
+    name: &str,
+    size: u64,
+    before: Option<&ProgressBar>,
+    downloading: bool,
+) -> ProgressBar {
+    let style = if downloading {
+        style("{prefix:11} {msg:32!} [{wide_bar:.cyan/dim}] {bytes}/{total_bytes} {bytes_per_sec}")
+    } else {
+        style("{prefix:11} {msg:32!} [{wide_bar:.cyan/dim}] {bytes}/{total_bytes} raw")
+    };
+    let row = ProgressBar::hidden()
+        .with_style(style)
+        .with_message(name.to_owned())
+        .with_prefix(if downloading {
+            "Downloading"
+        } else {
+            "Checking"
+        });
+    row.set_length(size);
+    match before {
+        Some(total) => DISPLAY.insert_before(total, row.clone()),
+        None => DISPLAY.add(row.clone()),
+    };
+    row.tick();
+    row
+}
+
+fn clear(row: &ProgressBar) {
+    row.finish_and_clear();
+    DISPLAY.remove(row);
+}
+
 impl Transfers {
     pub fn new(total: u64, quiet: bool) -> Self {
         let bar = ProgressBar::hidden();
@@ -76,30 +109,44 @@ impl Transfers {
         }
     }
 
-    pub fn start(&self, name: String, raw: u64, size: Option<u64>) -> Download<'_> {
-        let bar = ProgressBar::hidden();
-        if self.show_bars {
-            bar.set_message(name);
-        }
-        let transfer = Download {
+    pub fn start(&self, name: &str, raw: u64) -> Download<'_> {
+        let bar = self
+            .show_bars
+            .then(|| add_file_bar(name, raw, Some(&self.total), true));
+        self.download(raw, Some(raw), bar, None)
+    }
+
+    pub fn start_chunk<'a>(&'a self, file: &'a FileDownload<'a>, raw: u64) -> Download<'a> {
+        let bar = self.show_bars.then(|| {
+            file.bar
+                .get_or_init(|| add_file_bar(file.path, file.size, Some(&self.total), true))
+                .clone()
+        });
+        self.download(raw, None, bar, Some(file))
+    }
+
+    fn download<'a>(
+        &'a self,
+        raw: u64,
+        size: Option<u64>,
+        bar: Option<ProgressBar>,
+        file: Option<&'a FileDownload<'a>>,
+    ) -> Download<'a> {
+        Download {
             transfers: self,
             raw,
             bar,
-            size: Cell::new(None),
+            file,
+            size: Cell::new(size),
+            position: Cell::new(0),
             credited: Cell::new(0),
             started: Instant::now(),
             done: false,
-        };
-        transfer.start_body(size);
-        if self.show_bars {
-            DISPLAY.insert_before(&self.total, transfer.bar.clone());
-            transfer.bar.tick();
         }
-        transfer
     }
 
-    pub fn start_upload<'a>(&self, name: &'a str, cancelled: &'a AtomicBool) -> Upload<'a> {
-        Upload::open(name, self.quiet, Some(&self.total), Some(cancelled))
+    pub fn start_upload<'a>(&self, name: &str, size: u64, cancelled: &'a AtomicBool) -> Upload<'a> {
+        Upload::open(name, size, self.quiet, Some(&self.total), Some(cancelled))
     }
 
     pub fn summarize(&self, unit: &str) {
@@ -122,8 +169,33 @@ impl Transfers {
 impl Drop for Transfers {
     fn drop(&mut self) {
         if self.show_bars {
-            self.total.finish_and_clear();
-            DISPLAY.remove(&self.total);
+            clear(&self.total);
+        }
+    }
+}
+
+pub struct FileDownload<'a> {
+    path: &'a str,
+    size: u64,
+    remaining: AtomicUsize,
+    bar: OnceLock<ProgressBar>,
+}
+
+impl<'a> FileDownload<'a> {
+    pub fn new(path: &'a str, size: u64, chunks: usize) -> Self {
+        Self {
+            path,
+            size,
+            remaining: AtomicUsize::new(chunks),
+            bar: OnceLock::new(),
+        }
+    }
+}
+
+impl Drop for FileDownload<'_> {
+    fn drop(&mut self) {
+        if let Some(bar) = self.bar.get().filter(|bar| !bar.is_finished()) {
+            clear(bar);
         }
     }
 }
@@ -131,8 +203,10 @@ impl Drop for Transfers {
 pub struct Download<'a> {
     transfers: &'a Transfers,
     raw: u64,
-    bar: ProgressBar,
+    bar: Option<ProgressBar>,
+    file: Option<&'a FileDownload<'a>>,
     size: Cell<Option<u64>>,
+    position: Cell<u64>,
     credited: Cell<u64>,
     started: Instant,
     done: bool,
@@ -141,33 +215,33 @@ pub struct Download<'a> {
 impl Download<'_> {
     pub fn start_body(&self, size: Option<u64>) {
         // A retried GET starts a fresh response. Remove the previous attempt's progress.
-        self.transfers.total.dec(self.credited.replace(0));
+        self.rollback();
         self.size.set(size);
-        self.bar.reset();
-        if self.transfers.show_bars {
-            match size {
-                Some(size) => {
-                    self.bar.set_length(size);
-                    self.bar.set_style(style(
-                        "{msg:38!} [{wide_bar:.cyan/dim}] {bytes}/{total_bytes} {bytes_per_sec}",
-                    ));
-                }
-                None => self
-                    .bar
-                    .set_style(style("{msg:38!} {spinner:.cyan} {bytes} {bytes_per_sec}")),
-            }
-            self.bar.tick();
+        self.position.set(0);
+    }
+
+    fn rollback(&self) {
+        let bytes = self.credited.replace(0);
+        self.transfers.total.dec(bytes);
+        if let Some(bar) = &self.bar {
+            bar.dec(bytes);
+        }
+    }
+
+    fn credit(&self, bytes: u64) {
+        self.transfers.total.inc(bytes);
+        if let Some(bar) = &self.bar {
+            bar.inc(bytes);
         }
     }
 
     pub fn advance(&self, bytes: u64) {
-        self.bar.inc(bytes);
+        let position = self.position.get() + bytes;
+        self.position.set(position);
         if let Some(size) = self.size.get().filter(|&size| size != 0) {
-            let credited = (u128::from(self.bar.position().min(size)) * u128::from(self.raw)
-                / u128::from(size)) as u64;
-            self.transfers
-                .total
-                .inc(credited - self.credited.replace(credited));
+            let credited =
+                (u128::from(position.min(size)) * u128::from(self.raw) / u128::from(size)) as u64;
+            self.credit(credited - self.credited.replace(credited));
         }
     }
 
@@ -180,8 +254,8 @@ impl Download<'_> {
 
     pub fn finish(mut self) {
         self.done = true;
-        let bytes = self.bar.position();
-        self.transfers.total.inc(self.raw - self.credited.get());
+        let bytes = self.position.get();
+        self.credit(self.raw - self.credited.get());
         self.transfers.received.fetch_add(bytes, Ordering::Relaxed);
         self.transfers.completed.fetch_add(1, Ordering::Relaxed);
         self.transfers.finished_micros.fetch_max(
@@ -216,49 +290,43 @@ impl<R: Read> Read for TrackedReader<'_, '_, R> {
 impl Drop for Download<'_> {
     fn drop(&mut self) {
         if !self.done {
-            self.transfers.total.dec(self.credited.get());
+            self.rollback();
         }
-        if self.transfers.show_bars {
-            self.bar.finish_and_clear();
-            DISPLAY.remove(&self.bar);
+        if let Some(bar) = &self.bar
+            && self
+                .file
+                .is_none_or(|file| self.done && file.remaining.fetch_sub(1, Ordering::Relaxed) == 1)
+        {
+            clear(bar);
         }
     }
 }
 
 pub struct Upload<'a> {
-    name: &'a str,
     bar: Option<ProgressBar>,
     cancelled: Option<&'a AtomicBool>,
+    processed: Cell<u64>,
 }
 
 impl<'a> Upload<'a> {
-    pub fn new(name: &'a str, quiet: bool) -> Self {
-        Self::open(name, quiet, None, None)
+    pub fn new(name: &str, size: u64, quiet: bool) -> Self {
+        Self::open(name, size, quiet, None, None)
     }
 
     fn open(
-        name: &'a str,
+        name: &str,
+        size: u64,
         quiet: bool,
         before: Option<&ProgressBar>,
         cancelled: Option<&'a AtomicBool>,
     ) -> Self {
-        let bar = (!quiet && io::stderr().is_terminal() && !DISPLAY.is_hidden()).then(|| {
-            let row = ProgressBar::hidden().with_message(name.to_owned());
-            match before {
-                Some(total) => DISPLAY.insert_before(total, row),
-                None => DISPLAY.add(row),
-            }
-        });
-        let upload = Self {
-            name,
+        let bar = (!quiet && io::stderr().is_terminal() && !DISPLAY.is_hidden())
+            .then(|| add_file_bar(name, size, before, false));
+        Self {
             bar,
             cancelled,
-        };
-        upload.wait("Checking store");
-        if let Some(bar) = &upload.bar {
-            bar.enable_steady_tick(Duration::from_millis(125));
+            processed: Cell::new(0),
         }
-        upload
     }
 
     pub fn check_active(&self) -> Result<()> {
@@ -275,34 +343,35 @@ impl<'a> Upload<'a> {
         self.bar.is_some()
     }
 
-    pub fn object(&self, object: impl std::fmt::Display) {
+    pub fn phase(&self, phase: &'static str) {
         if let Some(bar) = &self.bar {
-            bar.set_message(format!("{object}  {}", self.name));
+            bar.set_prefix(phase);
         }
     }
 
-    pub fn wait(&self, phase: &'static str) {
+    pub fn complete_chunk(&self, raw: u64) {
+        let processed = self.processed.get() + raw;
+        self.processed.set(processed);
         if let Some(bar) = &self.bar {
-            bar.set_style(style("{spinner:.cyan} {prefix} {msg:42!} {elapsed}"));
-            bar.set_prefix(phase);
-            bar.reset_elapsed();
-            bar.tick();
+            bar.set_position(processed);
         }
     }
 
-    pub fn body<R: Read>(&self, phase: &'static str, reader: R, size: u64) -> impl Read + use<R> {
-        if let Some(bar) = &self.bar {
-            bar.reset();
-            bar.set_length(size);
-            bar.set_prefix(phase);
-            bar.set_style(style(
-                "{prefix} {msg:34!} [{wide_bar:.cyan/dim}] {bytes}/{total_bytes} {bytes_per_sec}",
-            ));
-            bar.tick();
-        }
+    pub fn body<R: Read>(
+        &self,
+        phase: &'static str,
+        reader: R,
+        size: u64,
+        raw: u64,
+    ) -> impl Read + use<R> {
+        self.phase(phase);
         UploadBody {
             reader,
             bar: self.bar.clone(),
+            processed: self.processed.get(),
+            position: 0,
+            size,
+            raw,
         }
     }
 }
@@ -310,9 +379,7 @@ impl<'a> Upload<'a> {
 impl Drop for Upload<'_> {
     fn drop(&mut self) {
         if let Some(bar) = &self.bar {
-            bar.disable_steady_tick();
-            bar.finish_and_clear();
-            DISPLAY.remove(bar);
+            clear(bar);
         }
     }
 }
@@ -320,16 +387,24 @@ impl Drop for Upload<'_> {
 struct UploadBody<R> {
     reader: R,
     bar: Option<ProgressBar>,
+    processed: u64,
+    position: u64,
+    size: u64,
+    raw: u64,
 }
 
 impl<R: Read> Read for UploadBody<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let limit = buffer.len().min(64 * 1024);
         let count = self.reader.read(&mut buffer[..limit])?;
-        if count != 0
+        if self.raw != 0
+            && count != 0
             && let Some(bar) = &self.bar
         {
-            bar.inc(count as u64);
+            self.position += count as u64;
+            let raw =
+                (u128::from(self.position) * u128::from(self.raw) / u128::from(self.size)) as u64;
+            bar.set_position(self.processed + raw);
         }
         Ok(count)
     }

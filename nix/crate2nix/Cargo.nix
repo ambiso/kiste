@@ -4567,6 +4567,10 @@ rec {
             packageId = "anyhow";
           }
           {
+            name = "bytes";
+            packageId = "bytes";
+          }
+          {
             name = "cap-fs-ext";
             packageId = "cap-fs-ext";
           }
@@ -4673,6 +4677,11 @@ rec {
           {
             name = "tempfile";
             packageId = "tempfile";
+          }
+          {
+            name = "tokio";
+            packageId = "tokio";
+            features = [ "rt-multi-thread" ];
           }
           {
             name = "tracing";
@@ -9301,7 +9310,7 @@ rec {
           "tracing" = [ "dep:tracing" ];
           "windows-sys" = [ "dep:windows-sys" ];
         };
-        resolvedDefaultFeatures = [ "bytes" "default" "io-util" "libc" "mio" "net" "rt" "socket2" "sync" "time" "windows-sys" ];
+        resolvedDefaultFeatures = [ "bytes" "default" "io-util" "libc" "mio" "net" "rt" "rt-multi-thread" "socket2" "sync" "time" "windows-sys" ];
       };
       "tokio-rustls" = rec {
         crateName = "tokio-rustls";

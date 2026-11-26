@@ -10,6 +10,7 @@ use crate::{
     transfers::{Download, Upload},
 };
 use anyhow::{Context, Result, ensure};
+use bytes::{Buf, Bytes};
 use percent_encoding::percent_decode_str;
 use reqwest::{
     Method, StatusCode, Url,
@@ -19,15 +20,16 @@ use reqwest::{
 use roxmltree::{Document, Node};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{Cursor, Read},
-    sync::Mutex,
+    io::{self, Cursor, Read},
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant, SystemTime},
 };
+use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use uuid::Uuid;
 
 const XML_LIMIT: usize = 32 * 1024 * 1024;
-const ENROLLMENT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const ENROLLMENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const LEASE_REQUEST: &str = "Second-90";
 const LEASE_MARGIN: Duration = Duration::from_secs(25);
 const PROPERTIES: &str = r#"<?xml version="1.0"?>
@@ -51,6 +53,51 @@ pub struct Dav {
     base: Url,
     file_id: Option<String>,
     collections: Mutex<BTreeSet<String>>,
+    enrollment: Mutex<Option<EnrollmentClient>>,
+}
+
+#[derive(Clone)]
+struct EnrollmentClient {
+    client: reqwest::Client,
+    runtime: Arc<Runtime>,
+}
+
+struct EnrollmentBody {
+    response: reqwest::Response,
+    runtime: Arc<Runtime>,
+    pending: Bytes,
+}
+
+impl Read for EnrollmentBody {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        while self.pending.is_empty() {
+            let next = self
+                .runtime
+                .block_on(self.response.chunk())
+                .map_err(|err| {
+                    let reason = if err.is_timeout() {
+                        format!(
+                            "WebDAV sent no enrollment data for {} seconds",
+                            ENROLLMENT_IDLE_TIMEOUT.as_secs()
+                        )
+                    } else {
+                        format!(
+                            "WebDAV enrollment download interrupted ({})",
+                            err.without_url()
+                        )
+                    };
+                    io::Error::other(Interrupted(reason))
+                })?;
+            let Some(bytes) = next else { return Ok(0) };
+            self.pending = bytes;
+        }
+        let count = self.pending.len().min(buffer.len());
+        self.pending.copy_to_slice(&mut buffer[..count]);
+        Ok(count)
+    }
 }
 
 struct DavLease<'a> {
@@ -120,6 +167,7 @@ impl Dav {
             base,
             file_id: None,
             collections: Mutex::new(BTreeSet::new()),
+            enrollment: Mutex::new(None),
         }
     }
 
@@ -213,33 +261,64 @@ impl Dav {
         }
     }
 
-    fn send(request: RequestBuilder, action: &str) -> Result<Response> {
-        let response = request.send().map_err(|err| {
-            let err = err.without_url();
-            if err.is_timeout() || err.is_connect() || err.is_request() || err.is_body() {
-                Interrupted(format!("{action}: WebDAV connection interrupted ({err})")).into()
-            } else {
-                anyhow::Error::from(err).context(action.to_owned())
-            }
-        })?;
-        if matches!(
-            response.status().as_u16(),
-            408 | 429 | 500 | 502 | 503 | 504
-        ) {
-            if let Some(delay) = auth::delay(&response) {
+    fn enrollment_client(&self) -> Result<EnrollmentClient> {
+        let mut enrollment = self
+            .enrollment
+            .lock()
+            .expect("enrollment client lock poisoned");
+        if let Some(client) = enrollment.as_ref() {
+            return Ok(client.clone());
+        }
+        let client = EnrollmentClient {
+            client: auth::enrollment_client(ENROLLMENT_IDLE_TIMEOUT)?,
+            runtime: Arc::new(
+                RuntimeBuilder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()?,
+            ),
+        };
+        *enrollment = Some(client.clone());
+        Ok(client)
+    }
+
+    fn request_error(err: reqwest::Error, action: &str) -> anyhow::Error {
+        let err = err.without_url();
+        if err.is_timeout() || err.is_connect() || err.is_request() || err.is_body() {
+            Interrupted(format!("{action}: WebDAV connection interrupted ({err})")).into()
+        } else {
+            anyhow::Error::from(err).context(action.to_owned())
+        }
+    }
+
+    fn check_transient(
+        status: StatusCode,
+        headers: &header::HeaderMap,
+        action: &str,
+    ) -> Result<()> {
+        if matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504) {
+            if let Some(delay) = auth::retry_after(headers) {
                 ensure!(
                     delay <= Duration::from_secs(30),
                     "{action}: HTTP {}; server requests a later retry",
-                    response.status().as_u16()
+                    status.as_u16()
                 );
                 thread::sleep(delay);
             }
             return Err(Interrupted(format!(
                 "{action}: temporary WebDAV HTTP {}",
-                response.status().as_u16()
+                status.as_u16()
             ))
             .into());
         }
+        Ok(())
+    }
+
+    fn send(request: RequestBuilder, action: &str) -> Result<Response> {
+        let response = request
+            .send()
+            .map_err(|err| Self::request_error(err, action))?;
+        Self::check_transient(response.status(), response.headers(), action)?;
         Ok(response)
     }
 
@@ -600,6 +679,7 @@ impl Dav {
         bytes: &[u8],
         guard: Option<&dyn Lease>,
         progress: &Upload<'_>,
+        raw_size: u64,
     ) -> Result<bool> {
         let staging = url_path(
             &self.base,
@@ -612,7 +692,8 @@ impl Dav {
         );
         let size = bytes.len() as u64;
         let body = if progress.visible() {
-            let reader = progress.body("Uploading", Cursor::new(bytes.to_vec()), size);
+            let phase = if raw_size == 0 { "Saving" } else { "Uploading" };
+            let reader = progress.body(phase, Cursor::new(bytes.to_vec()), size, raw_size);
             Body::sized(reader, size)
         } else {
             Body::from(bytes.to_vec())
@@ -628,7 +709,7 @@ impl Dav {
             status => return Err(Self::failure("upload staged object", status)),
         }
         let result = (|| {
-            progress.wait("Verifying upload");
+            progress.phase("Verifying");
             let readback = self
                 .get_url(&staging, bytes.len())?
                 .context("staged object disappeared")?;
@@ -636,7 +717,7 @@ impl Dav {
                 bytes == readback,
                 "staged object failed read-back verification"
             );
-            progress.wait("Saving to store");
+            progress.phase("Saving");
             let mut request = self
                 .request("MOVE", &staging)
                 .header("Destination", url.as_str())
@@ -867,6 +948,7 @@ impl Store for Dav {
         bytes: &[u8],
         guard: Option<&dyn Lease>,
         progress: &Upload<'_>,
+        raw_size: u64,
     ) -> Result<bool> {
         let parts = object.segments();
         self.mkcol(&parts[..4])?;
@@ -875,7 +957,13 @@ impl Store for Dav {
             OBJECTS_NAMESPACE.into(),
             "tmp".into(),
         ])?;
-        self.stage_move(&url_path(&self.base, parts), bytes, guard, progress)
+        self.stage_move(
+            &url_path(&self.base, parts),
+            bytes,
+            guard,
+            progress,
+            raw_size,
+        )
     }
 
     fn lock(&self) -> Result<Option<Box<dyn Lease + '_>>> {
@@ -1007,15 +1095,19 @@ impl Store for Dav {
             "objects is reserved for the Kiste store"
         );
         let url = url_path(&self.enrollment_base(directory)?, path.split('/'));
-        let response = Self::retry_read(|| {
-            Self::send(
-                self.request("GET", &url)
-                    .header(header::CACHE_CONTROL, "no-cache")
-                    .header(header::IF_MATCH, &file.etag)
-                    .timeout(ENROLLMENT_DOWNLOAD_TIMEOUT),
-                "download enrollment source",
-            )
-        })?;
+        let EnrollmentClient { client, runtime } = self.enrollment_client()?;
+        let mut request = client
+            .get(url)
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::IF_MATCH, &file.etag);
+        if let Some(credentials) = &self.credentials {
+            request = request.basic_auth(&credentials.username, Some(&credentials.password));
+        }
+        let action = "download enrollment source";
+        let response = runtime
+            .block_on(async { request.send().await })
+            .map_err(|err| Self::request_error(err, action))?;
+        Self::check_transient(response.status(), response.headers(), action)?;
         if response.status() != StatusCode::OK {
             return Err(Self::failure(
                 "download enrollment source",
@@ -1035,7 +1127,11 @@ impl Store for Dav {
                 .is_none_or(|size| size == file.size),
             "source file length changed during enrollment"
         );
-        Ok(Box::new(response))
+        Ok(Box::new(EnrollmentBody {
+            response,
+            runtime,
+            pending: Bytes::new(),
+        }))
     }
 
     fn inventory(&self, tick: &dyn Fn() -> Result<()>) -> Result<Vec<Listed>> {

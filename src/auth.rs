@@ -7,7 +7,7 @@ use anyhow::{Result, bail, ensure};
 use reqwest::{
     StatusCode,
     blocking::{Client, Response},
-    redirect,
+    header, redirect,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -25,6 +25,8 @@ const LOGIN_LIMIT: usize = 64 * 1024;
 const NEXTCLOUD_SERVICE: &str = "kiste-nextcloud";
 const WEBDAV_SERVICE: &str = "kiste-webdav";
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const USER_AGENT: &str = concat!("kiste/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -82,10 +84,19 @@ impl BasicCredentials {
 
 pub fn client() -> Result<Client> {
     Ok(Client::builder()
-        .user_agent(concat!("kiste/", env!("CARGO_PKG_VERSION")))
+        .user_agent(USER_AGENT)
         .redirect(redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(8))
+        .connect_timeout(CONNECT_TIMEOUT)
         .timeout(HTTP_TIMEOUT)
+        .build()?)
+}
+
+pub fn enrollment_client(idle_timeout: Duration) -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(idle_timeout)
         .build()?)
 }
 
@@ -94,8 +105,8 @@ pub fn json<T: DeserializeOwned>(res: Response, context: &str) -> Result<T> {
         .map_err(|_| anyhow::anyhow!("invalid {context} response"))
 }
 
-pub fn delay(response: &Response) -> Option<Duration> {
-    let value = response.headers().get("Retry-After")?.to_str().ok()?;
+pub fn retry_after(headers: &header::HeaderMap) -> Option<Duration> {
+    let value = headers.get(header::RETRY_AFTER)?.to_str().ok()?;
     if let Ok(seconds) = value.parse() {
         return Some(Duration::from_secs(seconds));
     }
@@ -400,7 +411,7 @@ pub fn login(server: &Url, allow_http: bool, client: &Client) -> Result<Credenti
             }
             StatusCode::NOT_FOUND => interval = Duration::from_secs(2),
             StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
-                interval = delay(&response).unwrap_or(Duration::from_secs(5));
+                interval = retry_after(response.headers()).unwrap_or(Duration::from_secs(5));
             }
             status => bail!("Nextcloud login poll returned HTTP {}", status.as_u16()),
         }

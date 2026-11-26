@@ -42,7 +42,7 @@ struct ServerState {
     drop_delete_response: bool,
     corrupt_listing: bool,
     reject_chunk_get: bool,
-    truncate_get: Option<String>,
+    truncate_get: Option<(String, usize)>,
     hold_first_staged_put: bool,
     overlapping_staged_puts: bool,
     rewrite_after_get: Option<(String, Vec<u8>)>,
@@ -435,11 +435,18 @@ impl Server {
                     .unwrap();
                 let request = request(&mut stream);
                 let mut state = server_state.lock().unwrap();
-                let truncate =
-                    request.method == "GET" && state.truncate_get.as_ref() == Some(&request.path);
-                if truncate {
-                    state.truncate_get = None;
-                }
+                let truncate = request.method == "GET"
+                    && state
+                        .truncate_get
+                        .as_mut()
+                        .is_some_and(|(path, remaining)| {
+                            if *path == request.path && *remaining != 0 {
+                                *remaining -= 1;
+                                true
+                            } else {
+                                false
+                            }
+                        });
                 let staged_put =
                     request.method == "PUT" && request.path.contains("/objects/kiste-v1/tmp/");
                 let hold = staged_put && std::mem::take(&mut state.hold_first_staged_put);
@@ -990,7 +997,7 @@ fn enrollment_can_be_rerun_after_a_disconnected_download() {
         for (path, bytes) in &sources {
             server.insert(path, Some(bytes.to_vec()));
         }
-        server.truncate_get = Some(sources[1].0.clone());
+        server.truncate_get = Some((sources[1].0.clone(), 3));
     }
 
     let output = fixture.kiste(&["enroll", "--jobs", "1"]);
@@ -1068,4 +1075,27 @@ fn enrollment_saves_independent_files_in_parallel_under_the_store_lock() {
             bytes
         );
     }
+}
+
+#[test]
+fn enrollment_retries_a_truncated_body_before_recording_the_file() {
+    let fixture = Fixture::new(Locking::Real);
+    let path = format!("{ROOT}/terrain.zip");
+    let bytes = b"terrain archive";
+    {
+        let mut server = fixture.server.state.lock().unwrap();
+        server.insert(&path, Some(bytes.to_vec()));
+        server.truncate_get = Some((path.clone(), 1));
+    }
+    fixture.ok(&["enroll"]);
+    assert_eq!(
+        fixture.server.state.lock().unwrap().truncate_get,
+        Some((path, 0))
+    );
+    fixture.ok(&["gc", "--local", "--execute"]);
+    fixture.ok(&["sync"]);
+    assert_eq!(
+        fs::read(fixture.root.join("assets/terrain.zip")).unwrap(),
+        bytes
+    );
 }

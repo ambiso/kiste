@@ -81,6 +81,7 @@ impl Store for Local {
         bytes: &[u8],
         guard: Option<&dyn Lease>,
         progress: &Upload<'_>,
+        raw_size: u64,
     ) -> Result<bool> {
         ensure!(
             guard.is_some(),
@@ -92,7 +93,7 @@ impl Store for Local {
         }
         let parent = path.parent().context("missing object parent")?;
         fs::create_dir_all(parent)?;
-        let source = progress.body("Writing", bytes, bytes.len() as u64);
+        let source = progress.body("Saving", bytes, bytes.len() as u64, raw_size);
         fsutil::atomic_write(&path, source, false)?;
         Ok(true)
     }

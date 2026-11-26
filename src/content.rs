@@ -3,7 +3,7 @@ use crate::{
     fsutil,
     model::{CHUNK_LIMIT, Chunk, DESCRIPTOR_LIMIT, Descriptor, FILE_LIMIT, Hash},
     storage::{Kind, Lease, Object, Store},
-    transfers::{self, Transfers, Upload},
+    transfers::{self, FileDownload, Transfers, Upload},
 };
 use anyhow::{Context, Result, bail, ensure};
 use fastcdc::v2020::StreamCDC;
@@ -143,6 +143,7 @@ pub fn verify_remote(
     existing: Option<&[u8]>,
     cache: Option<&Cache>,
     tick: &dyn Fn() -> Result<()>,
+    progress: Option<&Upload<'_>>,
 ) -> Result<Descriptor> {
     tick()?;
     let key = object(Kind::File, hash);
@@ -170,6 +171,9 @@ pub fn verify_remote(
             if let Some(cache) = cache {
                 cache.save(key, &bytes)?;
             }
+            if let Some(progress) = progress {
+                progress.complete_chunk(chunk.size as u64);
+            }
             Ok(data)
         },
         std::io::sink(),
@@ -194,8 +198,6 @@ pub struct PreparedFile {
 struct ChunkDownload<'a> {
     chunk: &'a Chunk,
     path: &'a str,
-    index: usize,
-    count: usize,
 }
 
 impl Content<'_, '_> {
@@ -225,8 +227,7 @@ impl Content<'_, '_> {
         let cache = self.cache;
         let mut chunks = BTreeMap::new();
         for (path, file) in files {
-            let count = file.descriptor.chunks.len();
-            for (index, chunk) in file.descriptor.chunks.iter().enumerate() {
+            for chunk in &file.descriptor.chunks {
                 match chunks.entry(chunk.sha256) {
                     Entry::Occupied(entry) => {
                         let existing: &ChunkDownload<'_> = entry.get();
@@ -238,12 +239,7 @@ impl Content<'_, '_> {
                     }
                     Entry::Vacant(entry) => {
                         if cache.size(object(Kind::Chunk, chunk.sha256))?.is_none() {
-                            entry.insert(ChunkDownload {
-                                chunk,
-                                path,
-                                index,
-                                count,
-                            });
+                            entry.insert(ChunkDownload { chunk, path });
                         }
                     }
                 }
@@ -259,19 +255,24 @@ impl Content<'_, '_> {
                 .context("download size overflow")
         })?;
         let transfers = Transfers::new(total, quiet);
+        let mut chunks: Vec<_> = chunks.into_values().collect();
+        chunks.sort_unstable_by_key(|job| job.path);
+        let files: BTreeMap<_, _> = chunks
+            .chunk_by(|a, b| a.path == b.path)
+            .map(|group| {
+                let path = group[0].path;
+                let size = group.iter().map(|job| job.chunk.size as u64).sum();
+                (path, FileDownload::new(path, size, group.len()))
+            })
+            .collect();
         transfers::parallel(
             jobs,
-            chunks.into_values(),
+            chunks.into_iter(),
             |job, _| {
                 let hash = job.chunk.sha256;
                 let span = tracing::debug_span!("chunk_download", %hash, path = job.path);
                 let _guard = span.enter();
-                let name = if job.count == 1 {
-                    job.path.to_owned()
-                } else {
-                    format!("{}/{} {}", job.index + 1, job.count, job.path)
-                };
-                let transfer = transfers.start(name, job.chunk.size as u64, None);
+                let transfer = transfers.start_chunk(&files[job.path], job.chunk.size as u64);
                 let bytes = store
                     .download_chunk(hash, &transfer)?
                     .with_context(|| format!("missing remote chunk {hash}"))?;
@@ -389,8 +390,15 @@ pub fn upload(
     tick()?;
     let key = object(Kind::File, hash);
     if let Some(existing) = store.get(key)? {
-        progress.wait("Verifying existing file");
-        verify_remote(store, hash, Some(&existing), Some(cache), &tick)?;
+        progress.phase("Verifying");
+        verify_remote(
+            store,
+            hash,
+            Some(&existing),
+            Some(cache),
+            &tick,
+            Some(progress),
+        )?;
         return Ok(());
     }
     let size = source.metadata()?.len();
@@ -404,8 +412,7 @@ pub fn upload(
     let mut hasher = Sha256::new();
     for piece in stream {
         tick()?;
-        progress.object(format_args!("chunk {}", descriptor.chunks.len() + 1));
-        progress.wait("Checking store");
+        progress.phase("Checking");
         let piece = piece.context("read FastCDC chunk")?;
         hasher.update(&piece.data);
         let chunk = Chunk {
@@ -415,12 +422,13 @@ pub fn upload(
         let chunk_key = object(Kind::Chunk, chunk.sha256);
         let encoded = match store.get(chunk_key)? {
             Some(bytes) => {
+                progress.phase("Verifying");
                 decode_chunk(&bytes, &chunk)?;
                 bytes
             }
             None => {
                 let bytes = encode_chunk(&piece.data, compression)?;
-                if store.publish(chunk_key, &bytes, lease, progress)? {
+                if store.publish(chunk_key, &bytes, lease, progress, chunk.size as u64)? {
                     bytes
                 } else {
                     let winner = store
@@ -432,6 +440,7 @@ pub fn upload(
             }
         };
         cache.save(chunk_key, &encoded)?;
+        progress.complete_chunk(chunk.size as u64);
         descriptor.chunks.push(chunk);
     }
     ensure!(
@@ -440,12 +449,12 @@ pub fn upload(
     );
     let encoded = descriptor.encode()?;
     tick()?;
-    progress.object("descriptor");
-    if store.publish(key, &encoded, lease, progress)? {
+    progress.phase("Saving");
+    if store.publish(key, &encoded, lease, progress, 0)? {
         cache.save(key, &encoded)?;
     } else {
-        progress.wait("Verifying existing file");
-        verify_remote(store, hash, None, Some(cache), &tick)?;
+        progress.phase("Verifying");
+        verify_remote(store, hash, None, Some(cache), &tick, None)?;
     }
     Ok(())
 }

@@ -7,7 +7,7 @@ use crate::{
     },
     project_fs::{self, ProjectDir},
     state::{Baseline, Pending, State},
-    storage::{Kind, Lease, Object, Store},
+    storage::{Interrupted, Kind, Lease, Object, Store},
     transfers::{self, Transfers, Upload},
     worktrees::{self, Worktrees},
 };
@@ -15,8 +15,11 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, atomic::Ordering},
+    thread,
+    time::Duration,
 };
 
 pub struct Workspace {
@@ -275,6 +278,7 @@ impl Workspace {
                     staged_hash == *hash,
                     "{path:?} changed before it could be staged"
                 );
+                let progress = Upload::new(path, file.metadata()?.len(), quiet);
                 upload(
                     file,
                     *hash,
@@ -282,7 +286,7 @@ impl Workspace {
                     remote,
                     &self.state.cache,
                     lease.as_deref(),
-                    &Upload::new(path, quiet),
+                    &progress,
                 )?;
             }
             if !quiet {
@@ -375,12 +379,30 @@ impl Workspace {
                 };
                 let span = tracing::debug_span!("source_download", %path);
                 let downloading = span.enter();
-                let transfer = transfers.start(path.clone(), file.size, Some(file.size));
-                let (hash, snapshot) = (|| {
+                let transfer = transfers.start(path, file.size);
+                let read_source = || {
+                    check_active()?;
                     let source = remote.open_enrollment_file(directory, path, file)?;
                     snapshot_stream(transfer.reader(source), file.size, workdir, &check_active)
-                })()
-                .with_context(|| format!("read enrollment source {path:?}"))?;
+                };
+                let mut result = read_source();
+                for (retry, delay) in [1, 2].into_iter().enumerate() {
+                    let Err(error) = &result else { break };
+                    let interrupted_body = error
+                        .downcast_ref::<io::Error>()
+                        .and_then(io::Error::get_ref)
+                        .is_some_and(|cause| cause.is::<Interrupted>());
+                    if !error.is::<Interrupted>() && !interrupted_body {
+                        break;
+                    }
+                    check_active()?;
+                    tracing::warn!(%path, retry = retry + 1, %error, "retrying enrollment download");
+                    transfer.start_body(Some(file.size));
+                    thread::sleep(Duration::from_secs(delay));
+                    result = read_source();
+                }
+                let (hash, snapshot) =
+                    result.with_context(|| format!("read enrollment source {path:?}"))?;
                 transfer.finish();
                 drop(downloading);
                 let target = format!("{destination}/{path}");
@@ -391,7 +413,7 @@ impl Workspace {
                 let span = tracing::debug_span!("source_publish", %path, %hash);
                 let _publishing = span.enter();
                 tracing::debug!("publishing source");
-                let progress = transfers.start_upload(path, cancelled);
+                let progress = transfers.start_upload(path, file.size, cancelled);
                 let entry = published
                     .lock()
                     .expect("enrollment publication map lock poisoned")
@@ -776,7 +798,7 @@ impl Workspace {
     pub fn verify(&self, remote: Option<&dyn Store>, clean: bool, quiet: bool) -> Result<()> {
         if let Some(store) = remote {
             for hash in self.desired.values().copied().collect::<BTreeSet<_>>() {
-                verify_remote(store, hash, None, Some(&self.state.cache), &|| Ok(()))?;
+                verify_remote(store, hash, None, Some(&self.state.cache), &|| Ok(()), None)?;
                 if !quiet {
                     eprintln!("Verified remote {}", hash.qualified());
                 }
