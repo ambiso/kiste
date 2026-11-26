@@ -40,6 +40,61 @@ impl Local {
         Ok(Self { root })
     }
 
+    pub(crate) fn inventory_at(root: &Path, tick: &dyn Fn() -> Result<()>) -> Result<Vec<Listed>> {
+        let mut entries = Vec::new();
+        for kind in [Kind::File, Kind::Chunk] {
+            let dir = root
+                .join(OBJECTS_DIRECTORY)
+                .join(OBJECTS_NAMESPACE)
+                .join(kind.directory());
+            if fsutil::check_path(&dir)?.is_none() {
+                continue;
+            }
+            for shard in fs::read_dir(&dir)? {
+                tick()?;
+                let shard = shard?;
+                let name = shard.file_name();
+                let Some(prefix) = name.to_str() else {
+                    continue;
+                };
+                if prefix.len() != 2
+                    || !prefix
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                {
+                    continue;
+                }
+                ensure!(
+                    fsutil::metadata(&shard.path())?.is_some_and(|m| m.is_dir()),
+                    "invalid object shard"
+                );
+                for entry in fs::read_dir(shard.path())? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let Some(suffix) = name.to_str() else {
+                        continue;
+                    };
+                    if suffix.len() != 62 {
+                        continue;
+                    }
+                    let Ok(hash) = Hash::parse(&format!("{prefix}{suffix}")) else {
+                        continue;
+                    };
+                    let m = fsutil::metadata(&entry.path())?
+                        .context("object disappeared during listing")?;
+                    ensure!(m.is_file(), "canonical object is not a file");
+                    entries.push(Listed {
+                        object: Object { kind, hash },
+                        size: m.len(),
+                        modified: m.modified()?,
+                        etag: None,
+                    });
+                }
+            }
+        }
+        Ok(entries)
+    }
+
     fn path(&self, object: Object) -> PathBuf {
         self.root
             .join(object.segments().iter().collect::<PathBuf>())
@@ -107,59 +162,7 @@ impl Store for Local {
     }
 
     fn inventory(&self, tick: &dyn Fn() -> Result<()>) -> Result<Vec<Listed>> {
-        let mut entries = Vec::new();
-        for kind in [Kind::File, Kind::Chunk] {
-            let dir = self
-                .root
-                .join(OBJECTS_DIRECTORY)
-                .join(OBJECTS_NAMESPACE)
-                .join(kind.directory());
-            if fsutil::check_path(&dir)?.is_none() {
-                continue;
-            }
-            for shard in fs::read_dir(&dir)? {
-                tick()?;
-                let shard = shard?;
-                let name = shard.file_name();
-                let Some(prefix) = name.to_str() else {
-                    continue;
-                };
-                if prefix.len() != 2
-                    || !prefix
-                        .bytes()
-                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-                {
-                    continue;
-                }
-                ensure!(
-                    fsutil::metadata(&shard.path())?.is_some_and(|m| m.is_dir()),
-                    "invalid object shard"
-                );
-                for entry in fs::read_dir(shard.path())? {
-                    let entry = entry?;
-                    let name = entry.file_name();
-                    let Some(suffix) = name.to_str() else {
-                        continue;
-                    };
-                    if suffix.len() != 62 {
-                        continue;
-                    }
-                    let Ok(hash) = Hash::parse(&format!("{prefix}{suffix}")) else {
-                        continue;
-                    };
-                    let m = fsutil::metadata(&entry.path())?
-                        .context("object disappeared during listing")?;
-                    ensure!(m.is_file(), "canonical object is not a file");
-                    entries.push(Listed {
-                        object: Object { kind, hash },
-                        size: m.len(),
-                        modified: m.modified()?,
-                        etag: None,
-                    });
-                }
-            }
-        }
-        Ok(entries)
+        Self::inventory_at(&self.root, tick)
     }
 
     fn delete(&self, item: &Listed, guard: Option<&dyn Lease>) -> Result<()> {

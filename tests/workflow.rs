@@ -136,7 +136,7 @@ fn revisions_dirty_files_deletions_and_offline_cache() {
     let project = Project::new();
     project.asset("world", &[b'a'; 8192]);
     project.asset("empty", b"");
-    project.ok(&["add", "assets"]);
+    project.ok(&["add", "--to-remote", "assets"]);
     let old = project.lock();
     let chunk_dir = project.store.join("objects/kiste-v1/chunks");
     let shard = fs::read_dir(&chunk_dir)
@@ -150,7 +150,7 @@ fn revisions_dirty_files_deletions_and_offline_cache() {
     assert!(chunk.len() < 8192);
 
     project.asset("world", &[b'b'; 8192]);
-    project.ok(&["add", "assets/world"]);
+    project.ok(&["add", "--to-remote", "assets/world"]);
     let new = project.lock();
     project.checkout(&old);
     project.ok(&["sync", "--offline"]);
@@ -182,7 +182,7 @@ fn du_reports_locked_bytes_and_the_actual_chunk_encoding_sizes() {
     project.asset("map", &[b'a'; 256]);
     project.asset("copy", &[b'a'; 256]);
     project.asset("raw", b"x");
-    project.ok(&["add", "assets"]);
+    project.ok(&["add", "--to-remote", "assets"]);
     project.asset("map", b"unrecorded change");
     project.asset("untracked", &[b'b'; 1024]);
 
@@ -213,13 +213,13 @@ fn transitions_and_stale_add_are_safe() {
     let p = Project::new();
     p.asset("world", b"old");
     p.asset("untracked", b"keep me");
-    p.ok(&["add", "assets/world"]);
+    p.ok(&["add", "--to-remote", "assets/world"]);
     let old = p.lock();
     p.ok(&["rm", "assets/world"]);
     assert_eq!(fs::read(p.root.join("assets/world")).unwrap(), b"old");
     fs::remove_file(p.root.join("assets/world")).unwrap();
     p.asset("world/new", b"new");
-    success(p.kiste_at(&p.root.join("assets"), &["add", "world/new"]));
+    success(p.kiste_at(&p.root.join("assets"), &["add", "--to-remote", "world/new"]));
     let new = p.lock();
     p.checkout(&old);
     rejects(p.kiste(&["add", "assets/world/new"]), "previous checkout");
@@ -280,7 +280,7 @@ fn linked_worktrees_keep_independent_assets() {
     let project = Project::new();
     let bytes = vec![b'a'; 128 * 1024];
     project.asset("map.bin", &bytes);
-    project.ok(&["add", "assets"]);
+    project.ok(&["add", "--to-remote", "assets"]);
     success(git(&project.root, &["init", "-q"]));
     commit(&project, "Record assets");
 
@@ -355,7 +355,7 @@ fn ntfs_worktrees_share_protected_files_and_can_unprotect_update_and_prune() {
     let project = Project::new();
     let bytes = vec![b'a'; 128 * 1024];
     project.asset("map.bin", &bytes);
-    project.ok(&["add", "assets"]);
+    project.ok(&["add", "--to-remote", "assets"]);
     success(git(&project.root, &["init", "-q"]));
     commit(&project, "Record assets");
     let probe = tempfile::tempfile_in(project._temp.path()).unwrap();
@@ -401,7 +401,7 @@ fn ntfs_worktrees_share_protected_files_and_can_unprotect_update_and_prune() {
     assert_eq!(fs::read(&other).unwrap(), bytes);
 
     project.asset("map.bin", b"updated asset");
-    project.ok(&["add", "assets"]);
+    project.ok(&["add", "--to-remote", "assets"]);
     fs::write(second.join("kiste.lock"), project.lock()).unwrap();
     success(project.kiste_at(&second, &["sync", "--offline"]));
     assert_eq!(fs::read(&other).unwrap(), b"updated asset");
@@ -418,13 +418,13 @@ fn gc_preserves_git_history_and_requires_explicit_scope() {
     success(git(&p.root, &["init", "-q"]));
     commit(&p, "Initialize");
     p.asset("historical", b"old bytes");
-    p.ok(&["add", "assets/historical"]);
+    p.ok(&["add", "--to-remote", "assets/historical"]);
     let historical_lock = p.lock();
     commit(&p, "Record old asset");
     p.ok(&["rm", "assets/historical"]);
     commit(&p, "Remove old asset from checkout");
     p.asset("orphan", b"unpublished object");
-    p.ok(&["add", "assets/orphan"]);
+    p.ok(&["add", "--to-remote", "assets/orphan"]);
     p.ok(&["rm", "assets/orphan"]);
     rejects(p.kiste(&["gc", "--remote"]), "historical retention roots");
     rejects(
@@ -567,6 +567,7 @@ fn disjoint_lockfile_edits_merge_in_git_and_jujutsu() {
         &["merge", "--no-commit", "--no-ff", "kiste-left-fixture"],
     ));
     let merged = p.lock();
+    p.ok(&["push"]);
     p.ok(&["verify", "--remote"]);
     p.ok(&["verify", "--clean"]);
     success(git(&p.root, &["merge", "--abort"]));

@@ -578,7 +578,7 @@ impl Fixture {
 
     fn add_and_remove_orphan(&self) {
         fs::write(self.root.join("assets/live"), b"shared and historical").unwrap();
-        self.ok(&["add", "assets/live"]);
+        self.ok(&["add", "--to-remote", "assets/live"]);
         fs::copy(self.root.join("kiste.ncl"), self.history.join("kiste.ncl")).unwrap();
         fs::copy(
             self.root.join("kiste.lock"),
@@ -586,7 +586,7 @@ impl Fixture {
         )
         .unwrap();
         fs::write(self.root.join("assets/orphan"), b"gone from history").unwrap();
-        self.ok(&["add", "assets/orphan"]);
+        self.ok(&["add", "--to-remote", "assets/orphan"]);
         fs::copy(self.root.join("kiste.lock"), self.history.join("both.lock")).unwrap();
         self.ok(&["rm", "assets/live", "assets/orphan"]);
     }
@@ -895,7 +895,7 @@ fn generic_webdav_enrolls_publishes_and_collects_only_managed_objects() {
 
     let replacement = fixture.root.join("assets/replacement.txt");
     fs::write(&replacement, b"new managed data").unwrap();
-    fixture.ok(&["add", "assets/replacement.txt"]);
+    fixture.ok(&["add", "--to-remote", "assets/replacement.txt"]);
     fixture.ok(&["rm", "assets/original.txt"]);
     fixture.ok(&[
         "gc",
@@ -920,10 +920,56 @@ fn generic_webdav_enrolls_publishes_and_collects_only_managed_objects() {
 }
 
 #[test]
+fn add_is_local_and_push_uses_locked_bytes_after_cache_pruning() {
+    let fixture = Fixture::new(Locking::Real);
+    let published = fixture.root.join("assets/published");
+    fs::write(&published, b"published earlier").unwrap();
+    fixture.ok(&["add", "--to-remote", "assets/published"]);
+    let (sequence, locks) = {
+        let server = fixture.server.state.lock().unwrap();
+        (server.sequence, server.lock_count)
+    };
+
+    let pending = fixture.root.join("assets/pending");
+    fs::write(&pending, b"locked bytes").unwrap();
+    let added = fixture
+        .command()
+        .args(["add", "assets/pending"])
+        .output()
+        .unwrap();
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let pinned = fs::read(fixture.root.join("kiste.lock")).unwrap();
+    {
+        let server = fixture.server.state.lock().unwrap();
+        assert_eq!((server.sequence, server.lock_count), (sequence, locks));
+    }
+
+    fs::write(&pending, b"later local edit").unwrap();
+    fixture.ok(&["gc", "--local", "--execute"]);
+    let report = fixture.kiste(&["du", "--offline"]);
+    assert!(
+        !report.status.success(),
+        "the published file should be pruned"
+    );
+    fixture.ok(&["push"]);
+    assert_eq!(fs::read(fixture.root.join("kiste.lock")).unwrap(), pinned);
+    assert_eq!(fs::read(&pending).unwrap(), b"later local edit");
+    fixture.ok(&["gc", "--local", "--execute"]);
+    assert!(!fixture.kiste(&["du", "--offline"]).status.success());
+    fs::remove_file(&pending).unwrap();
+    fixture.ok(&["sync", "--restore-missing"]);
+    assert_eq!(fs::read(pending).unwrap(), b"locked bytes");
+}
+
+#[test]
 fn du_reads_webdav_sizes_without_downloading_chunks() {
     let fixture = Fixture::new(Locking::Real);
     fs::write(fixture.root.join("assets/world"), [b'a'; 128]).unwrap();
-    fixture.ok(&["add", "assets"]);
+    fixture.ok(&["add", "--to-remote", "assets"]);
     let mut server = fixture.server.state.lock().unwrap();
     server.reject_chunk_get = true;
     let (path, size) = server

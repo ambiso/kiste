@@ -93,7 +93,7 @@ enum Action {
     Logout,
     /// Print the configured Nextcloud folder's server-assigned file ID.
     FolderId,
-    /// Record selected files or directories after publishing verified remote objects.
+    /// Record selected files or directories in the local cache and kiste.lock.
     Add {
         #[arg(required = true)]
         paths: Vec<String>,
@@ -102,7 +102,15 @@ enum Action {
             help = "Allow recording unchanged files from an earlier checkout"
         )]
         allow_stale: bool,
+        #[arg(
+            long,
+            conflicts_with = "offline",
+            help = "Publish verified objects before updating kiste.lock"
+        )]
+        to_remote: bool,
     },
+    /// Publish the files pinned by the current kiste.lock.
+    Push,
     /// Record existing files from a WebDAV collection in kiste.lock.
     Enroll {
         #[arg(
@@ -479,9 +487,19 @@ fn run(cli: Cli) -> Result<()> {
             println!("{}", remote()?.folder_id()?);
             Ok(())
         }
-        Action::Add { paths, allow_stale } => {
-            workspace.add(paths, &cwd, *allow_stale, remote()?, cli.quiet)
-        }
+        Action::Add {
+            paths,
+            allow_stale,
+            to_remote,
+        } => workspace.add(
+            paths,
+            &cwd,
+            *allow_stale,
+            to_remote.then(remote).transpose()?,
+            cli.quiet,
+        ),
+        Action::Push if workspace.desired.is_empty() => Ok(()),
+        Action::Push => workspace.push(remote()?, cli.quiet),
         Action::Enroll {
             source,
             into,

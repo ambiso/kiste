@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use fastcdc::v2020::StreamCDC;
 use sha2::{Digest as _, Sha256};
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fs::{self, File},
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
@@ -51,12 +51,15 @@ impl Cache {
     }
 
     fn save(&self, object: Object, bytes: &[u8]) -> Result<()> {
-        let path = self.path(object);
-        if fsutil::check_path(&path)?.is_some() {
+        Self::install(&self.path(object), bytes)
+    }
+
+    fn install(path: &Path, bytes: &[u8]) -> Result<()> {
+        if fsutil::check_path(path)?.is_some() {
             return Ok(());
         }
         fs::create_dir_all(path.parent().context("missing cache directory")?)?;
-        match fsutil::atomic_write(&path, bytes, false) {
+        match fsutil::atomic_write(path, bytes, false) {
             Ok(()) => Ok(()),
             Err(err)
                 if err
@@ -68,6 +71,59 @@ impl Cache {
             }
             Err(err) => Err(err),
         }
+    }
+
+    fn pending_path(&self, hash: Hash) -> PathBuf {
+        self.objects.join("pending").join(hash.to_string())
+    }
+
+    pub fn protect(&self, hash: Hash) -> Result<()> {
+        Self::install(&self.pending_path(hash), b"")
+    }
+
+    pub fn acknowledge_push(&self, hash: Hash) -> Result<()> {
+        match fs::remove_file(self.pending_path(hash)) {
+            Ok(()) => fsutil::sync_dir(&self.objects.join("pending")),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub fn pending_objects(&self) -> Result<BTreeSet<Object>> {
+        let pending = self.objects.join("pending");
+        let mut objects = BTreeSet::new();
+        if fsutil::check_path(&pending)?.is_some() {
+            for entry in fs::read_dir(pending)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_str().context("invalid pending publication name")?;
+                // Atomic installation can leave a temporary file if a process is killed.
+                if name.starts_with(".tmp") {
+                    continue;
+                }
+                let hash = Hash::parse(name)?;
+                let key = object(Kind::File, hash);
+                let descriptor = Descriptor::parse(&self.require(key)?)?;
+                objects.insert(key);
+                objects.extend(
+                    descriptor
+                        .chunks
+                        .iter()
+                        .map(|chunk| object(Kind::Chunk, chunk.sha256)),
+                );
+            }
+        }
+        Ok(objects)
+    }
+
+    pub fn remove(&self, key: Object) -> Result<()> {
+        let path = self.path(key);
+        fs::remove_file(&path).with_context(|| format!("prune {}", path.display()))
+    }
+
+    fn require(&self, key: Object) -> Result<Vec<u8>> {
+        self.get(key)?
+            .with_context(|| format!("{} object {} is not cached", key.kind.directory(), key.hash))
     }
 }
 
@@ -374,11 +430,68 @@ impl<R: Read, W: Write> Read for Snapshot<'_, R, W> {
     }
 }
 
-pub fn upload(
+fn store_chunk(
+    chunk: &Chunk,
+    store: Option<&dyn Store>,
+    cache: &Cache,
+    lease: Option<&dyn Lease>,
+    progress: &Upload<'_>,
+    encoded: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let key = object(Kind::Chunk, chunk.sha256);
+    let existing = match store {
+        Some(store) => store.get(key)?,
+        None => cache.get(key)?,
+    };
+    let (bytes, decoded) = if let Some(bytes) = existing {
+        progress.phase("Verifying");
+        let decoded = decode_chunk(&bytes, chunk)?;
+        (bytes, decoded)
+    } else {
+        let bytes = encoded()?;
+        let decoded = decode_chunk(&bytes, chunk)?;
+        if let Some(store) = store
+            && !store.publish(key, &bytes, lease, progress, chunk.size as u64)?
+        {
+            let winner = store.get(key)?.context("published chunk disappeared")?;
+            let decoded = decode_chunk(&winner, chunk)?;
+            (winner, decoded)
+        } else {
+            (bytes, decoded)
+        }
+    };
+    cache.save(key, &bytes)?;
+    progress.complete_chunk(chunk.size as u64);
+    Ok(decoded)
+}
+
+fn store_descriptor(
+    hash: Hash,
+    encoded: &[u8],
+    store: Option<&dyn Store>,
+    cache: &Cache,
+    lease: Option<&dyn Lease>,
+    progress: &Upload<'_>,
+    tick: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    tick()?;
+    let key = object(Kind::File, hash);
+    progress.phase("Saving");
+    if let Some(store) = store
+        && !store.publish(key, encoded, lease, progress, 0)?
+    {
+        progress.phase("Verifying");
+        verify_remote(store, hash, None, Some(cache), tick, None)?;
+        return Ok(());
+    }
+    cache.save(key, encoded)
+}
+
+pub fn save_file(
     source: File,
     hash: Hash,
     policy: (&Chunking, Compression),
-    store: &dyn Store,
+    store: Option<&dyn Store>,
     cache: &Cache,
     lease: Option<&dyn Lease>,
     progress: &Upload<'_>,
@@ -389,17 +502,33 @@ pub fn upload(
     };
     tick()?;
     let key = object(Kind::File, hash);
-    if let Some(existing) = store.get(key)? {
+    if let Some(store) = store {
+        if let Some(existing) = store.get(key)? {
+            progress.phase("Verifying");
+            verify_remote(
+                store,
+                hash,
+                Some(&existing),
+                Some(cache),
+                &tick,
+                Some(progress),
+            )?;
+            return Ok(());
+        }
+    } else if let Some(existing) = cache.get(key)? {
+        let descriptor = Descriptor::parse(&existing)?;
         progress.phase("Verifying");
-        verify_remote(
-            store,
+        return verify_file(
             hash,
-            Some(&existing),
-            Some(cache),
-            &tick,
-            Some(progress),
-        )?;
-        return Ok(());
+            &descriptor,
+            |chunk| {
+                let bytes = cache.require(object(Kind::Chunk, chunk.sha256))?;
+                let decoded = decode_chunk(&bytes, chunk)?;
+                progress.complete_chunk(chunk.size as u64);
+                Ok(decoded)
+            },
+            std::io::sink(),
+        );
     }
     let size = source.metadata()?.len();
     let (chunking, compression) = policy;
@@ -412,51 +541,80 @@ pub fn upload(
     let mut hasher = Sha256::new();
     for piece in stream {
         tick()?;
-        progress.phase("Checking");
+        progress.phase(if store.is_some() {
+            "Checking"
+        } else {
+            "Caching"
+        });
         let piece = piece.context("read FastCDC chunk")?;
         hasher.update(&piece.data);
         let chunk = Chunk {
             sha256: Hash::bytes(&piece.data),
             size: piece.data.len(),
         };
-        let chunk_key = object(Kind::Chunk, chunk.sha256);
-        let encoded = match store.get(chunk_key)? {
-            Some(bytes) => {
-                progress.phase("Verifying");
-                decode_chunk(&bytes, &chunk)?;
-                bytes
-            }
-            None => {
-                let bytes = encode_chunk(&piece.data, compression)?;
-                if store.publish(chunk_key, &bytes, lease, progress, chunk.size as u64)? {
-                    bytes
-                } else {
-                    let winner = store
-                        .get(chunk_key)?
-                        .context("published chunk disappeared")?;
-                    decode_chunk(&winner, &chunk)?;
-                    winner
-                }
-            }
-        };
-        cache.save(chunk_key, &encoded)?;
-        progress.complete_chunk(chunk.size as u64);
+        store_chunk(&chunk, store, cache, lease, progress, || {
+            encode_chunk(&piece.data, compression)
+        })?;
         descriptor.chunks.push(chunk);
     }
     ensure!(
         Hash::finish(hasher) == hash,
         "staged file changed while chunking"
     );
-    let encoded = descriptor.encode()?;
+    store_descriptor(
+        hash,
+        &descriptor.encode()?,
+        store,
+        cache,
+        lease,
+        progress,
+        &tick,
+    )
+}
+
+pub fn push_file(
+    hash: Hash,
+    path: &str,
+    store: &dyn Store,
+    cache: &Cache,
+    lease: Option<&dyn Lease>,
+    quiet: bool,
+) -> Result<()> {
+    let tick = || lease.map_or(Ok(()), Lease::check);
     tick()?;
-    progress.phase("Saving");
-    if store.publish(key, &encoded, lease, progress, 0)? {
-        cache.save(key, &encoded)?;
-    } else {
+    let key = object(Kind::File, hash);
+    if let Some(existing) = store.get(key)? {
+        let progress = Upload::new(path, Descriptor::parse(&existing)?.size, quiet);
         progress.phase("Verifying");
-        verify_remote(store, hash, None, Some(cache), &tick, None)?;
+        verify_remote(
+            store,
+            hash,
+            Some(&existing),
+            Some(cache),
+            &tick,
+            Some(&progress),
+        )?;
+        return Ok(());
     }
-    Ok(())
+
+    let encoded = cache.require(key).with_context(|| {
+        format!("cannot push {path:?}; restore the locked bytes and run kiste add again")
+    })?;
+    let descriptor = Descriptor::parse(&encoded)?;
+    let progress = Upload::new(path, descriptor.size, quiet);
+    verify_file(
+        hash,
+        &descriptor,
+        |chunk| {
+            tick()?;
+            progress.phase("Checking");
+            store_chunk(chunk, Some(store), cache, lease, &progress, || {
+                cache.require(object(Kind::Chunk, chunk.sha256))
+            })
+        },
+        std::io::sink(),
+    )?;
+    store_descriptor(hash, &encoded, Some(store), cache, lease, &progress, &tick)
 }
 
 #[cfg(test)]

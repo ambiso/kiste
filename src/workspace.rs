@@ -1,6 +1,6 @@
 use crate::{
     config::{CONFIG_LIMIT, Config, Storage},
-    content::{Content, snapshot, snapshot_stream, upload, verify_remote},
+    content::{Content, push_file, save_file, snapshot, snapshot_stream, verify_remote},
     model::{
         CONFIG, Files, Hash, LOCK_LIMIT, LOCKFILE, beneath, component, fold, lock_bytes,
         parse_lock, portable, reserved_project_path,
@@ -151,13 +151,11 @@ fn check_spelling(project: &ProjectDir, path: &str) -> Result<()> {
     Ok(())
 }
 
-fn release_after_save(lease: Option<Box<dyn Lease + '_>>) {
+fn release_publication_lock(lease: Option<Box<dyn Lease + '_>>) {
     if let Some(guard) = lease
         && let Err(err) = guard.release()
     {
-        eprintln!(
-            "Saved kiste.lock. WebDAV unlock could not be confirmed. The lease expires automatically. {err:#}"
-        );
+        eprintln!("WebDAV unlock could not be confirmed. The lease expires automatically. {err:#}");
     }
 }
 
@@ -251,7 +249,7 @@ impl Workspace {
         arguments: &[String],
         cwd: &Path,
         allow_stale: bool,
-        remote: &dyn Store,
+        remote: Option<&dyn Store>,
         quiet: bool,
     ) -> Result<()> {
         let selected = self.selected_files(arguments, cwd)?;
@@ -266,11 +264,13 @@ impl Workspace {
             next.insert(path.clone(), *hash);
         }
         let encoded = lock_bytes(&next, &self.config.roots)?;
-        let lease = remote.lock()?;
-        remote.begin_publish(lease.as_deref())?;
-        let mut uploaded = BTreeSet::new();
+        let lease = remote.map(Store::lock).transpose()?.flatten();
+        if let Some(remote) = remote {
+            remote.begin_publish(lease.as_deref())?;
+        }
+        let mut saved = BTreeSet::new();
         for (path, hash) in &selected {
-            if uploaded.insert(*hash) {
+            if saved.insert(*hash) {
                 let (staged_hash, file) =
                     snapshot(self.files.open_file(path)?, &self.state.directory)
                         .with_context(|| format!("stage {path:?}"))?;
@@ -279,7 +279,7 @@ impl Workspace {
                     "{path:?} changed before it could be staged"
                 );
                 let progress = Upload::new(path, file.metadata()?.len(), quiet);
-                upload(
+                save_file(
                     file,
                     *hash,
                     (&self.config.chunking, self.config.compression),
@@ -290,23 +290,66 @@ impl Workspace {
                 )?;
             }
             if !quiet {
-                eprintln!("Verified {path}");
+                let action = if remote.is_some() {
+                    "Verified"
+                } else {
+                    "Recorded"
+                };
+                eprintln!("{action} {path}");
             }
         }
         for (path, hash) in &selected {
             ensure!(
                 self.files.hash(path)? == Some(*hash),
-                "{path:?} changed while uploading; run add again when editing is finished"
+                "{path:?} changed during add; run add again when editing is finished"
             );
         }
         if let Some(guard) = lease.as_deref() {
             guard.check()?;
         }
+        for hash in saved {
+            if remote.is_some() {
+                self.state.cache.acknowledge_push(hash)?;
+            } else {
+                self.state.cache.protect(hash)?;
+            }
+        }
         self.commit_lock(
             encoded,
             selected.into_iter().map(|(p, h)| (p, Some(h))).collect(),
         )?;
-        release_after_save(lease);
+        release_publication_lock(lease);
+        Ok(())
+    }
+
+    pub fn push(&self, remote: &dyn Store, quiet: bool) -> Result<()> {
+        self.check_revision()?;
+        let lease = remote.lock()?;
+        remote.begin_publish(lease.as_deref())?;
+        let mut pushed = BTreeSet::new();
+        for (path, &hash) in &self.desired {
+            if pushed.insert(hash) {
+                self.check_revision()?;
+                push_file(
+                    hash,
+                    path,
+                    remote,
+                    &self.state.cache,
+                    lease.as_deref(),
+                    quiet,
+                )
+                .with_context(|| format!("push locked asset {path:?}"))?;
+                self.state.cache.acknowledge_push(hash)?;
+            }
+        }
+        self.check_revision()?;
+        if let Some(guard) = lease.as_deref() {
+            guard.check()?;
+        }
+        release_publication_lock(lease);
+        if !quiet {
+            eprintln!("Verified {} files in storage.", self.desired.len());
+        }
         Ok(())
     }
 
@@ -422,8 +465,17 @@ impl Workspace {
                     .clone();
                 let mut done = entry.lock().expect("enrollment publication lock poisoned");
                 if !*done {
-                    upload(snapshot, hash, policy, remote, cache, lease_ref, &progress)
-                        .with_context(|| format!("publish enrollment source {path:?}"))?;
+                    save_file(
+                        snapshot,
+                        hash,
+                        policy,
+                        Some(remote),
+                        cache,
+                        lease_ref,
+                        &progress,
+                    )
+                    .with_context(|| format!("publish enrollment source {path:?}"))?;
+                    cache.acknowledge_push(hash)?;
                     *done = true;
                 }
                 tracing::debug!("source published");
@@ -443,7 +495,7 @@ impl Workspace {
         let encoded = lock_bytes(&next, &self.config.roots)?;
         tick()?;
         self.commit_lock(encoded, BTreeMap::new())?;
-        release_after_save(lease);
+        release_publication_lock(lease);
         if !quiet {
             println!(
                 "Recorded {} files in {LOCKFILE}. Run kiste sync to materialize them.",

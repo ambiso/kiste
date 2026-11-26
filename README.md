@@ -4,7 +4,7 @@
 
 Kiste stores large project assets in Nextcloud, a WebDAV collection, or a separate filesystem directory. Track `kiste.ncl` and `kiste.lock` in Git or Jujutsu and ignore the managed directories. Each revision of the lockfile identifies the exact assets for that revision.
 
-`kiste add` publishes immutable FastCDC chunks and a file descriptor before updating the lockfile. SHA-256 addresses the original bytes. Kiste uses zstd by default and stores a chunk raw when compression would increase its size. `kiste sync` restores verified files from the local cache or configured storage and preserves edits you have yet to record.
+`kiste add` records assets in the local cache and updates the lockfile. `kiste push` publishes the locked content to storage. SHA-256 addresses the original bytes, and FastCDC splits files into chunks. Kiste uses zstd by default and stores a chunk raw when compression would increase its size. `kiste sync` restores verified files from the local cache or configured storage and preserves edits you have yet to record.
 
 ## Start a project
 
@@ -13,6 +13,7 @@ Create a shared folder in Nextcloud, then run these commands in the project.
 ```sh
 kiste init nextcloud --server cloud.example.org --remote-directory GameAssets --root assets
 kiste add assets
+kiste push
 ```
 
 `kiste init` takes a storage backend. The Nextcloud backend accepts a hostname or a full HTTPS URL. A hostname uses HTTPS by default.
@@ -28,13 +29,14 @@ For a generic WebDAV server, create a collection and run `kiste init webdav --ur
 Run commands from the project root or a subdirectory. Kiste searches upward for `kiste.ncl`. Use `--project PATH` to select a project explicitly. File arguments resolve from the current directory when it is inside that project, and from the project root otherwise.
 
 - `kiste status` reports clean, stale, modified, missing, untracked, deleted locally, and conflicting files. Use `--json` for scripts.
-- `kiste add PATH...` explicitly records those files or directories. A directory selection leaves any missing lockfile entries in place.
+- `kiste add PATH...` records those files or directories locally. A directory selection leaves any missing lockfile entries in place. Use `--to-remote` to publish the selected content before updating the lockfile.
+- `kiste push` publishes the current lockfile's content. Push before sharing a lockfile that refers to newly added assets.
 - `kiste rm PATH...` removes references and retains working files. Historical objects remain available.
 - `kiste sync --offline` uses the verified local cache. Use `--restore-missing` to restore locked files you deleted locally.
 - `kiste unprotect assets/path` makes a file or directory of assets independently writable before editing. It works offline and preserves local edits.
 - `kiste verify` checks working files and available cached objects for the current lockfile. Use `--clean` to check for untracked files, or `--remote` to verify entire files from the store.
 - `kiste du` shows the original size of all paths in `kiste.lock`, the raw size of unique chunks, and their stored size. Each percentage compares with the preceding row. Stored sizes include encoding bytes and exclude file descriptors and storage overhead. `kiste du --offline` uses the local object cache.
-- `kiste gc --local` previews pruning this store’s cache. Use `--execute` to prune it. Future materialization may need the remote store.
+- `kiste gc --local` previews pruning this store’s cache. Use `--execute` to prune it. The cache retains assets awaiting publication. Future materialization of published assets may need the remote store.
 
 Sync preflights conflicts and stages verified replacement bytes. It removes only unchanged, previously materialized files and removes empty directories when needed for a file/directory transition. Close editors and the game during revision switches. Kiste’s workspace lock coordinates Kiste processes. Other programs can still change files in the interval between a check and a filesystem operation.
 

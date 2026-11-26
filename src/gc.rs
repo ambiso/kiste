@@ -3,7 +3,7 @@ use crate::{
     content::verify_remote,
     fsutil,
     model::{CONFIG, Hash, LOCK_LIMIT, LOCKFILE, parse_lock},
-    storage::{Interrupted, Kind, Lease, Listed, Object, Store, dav},
+    storage::{Interrupted, Kind, Lease, Listed, Object, Store, dav, local::Local},
     workspace::Workspace,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -496,25 +496,47 @@ fn show(plan: &Plan, path: &Path, options: &Options<'_>) -> Result<()> {
 pub fn local(workspace: &Workspace, execute: bool, quiet: bool) -> Result<()> {
     #[cfg(windows)]
     crate::worktrees::prune(&workspace.root, execute, quiet)?;
-    let cache = &workspace.state.cache.objects;
-    if fsutil::check_path(cache)?.is_none() {
+    let cache = &workspace.state.cache;
+    let pending = cache.pending_objects()?;
+    let path = &cache.objects;
+    if fsutil::check_path(path)?.is_none() {
         if !quiet {
             println!("This store's local cache is empty.");
         }
         return Ok(());
     }
+    if !pending.is_empty() {
+        let inventory = Local::inventory_at(path, &|| Ok(()))?;
+        let mut count = 0;
+        for entry in inventory {
+            if !pending.contains(&entry.object) {
+                if execute {
+                    cache.remove(entry.object)?;
+                }
+                count += 1;
+            }
+        }
+        if !quiet {
+            let action = if execute { "Pruned" } else { "Can prune" };
+            println!(
+                "{action} {count} cached objects. Retaining {} unpublished objects.",
+                pending.len()
+            );
+        }
+        return Ok(());
+    }
     if execute {
-        fs::remove_dir_all(cache).with_context(|| format!("prune {}", cache.display()))?;
+        fs::remove_dir_all(path).with_context(|| format!("prune {}", path.display()))?;
         if !quiet {
             println!(
                 "Pruned {}. Future materialization may need the remote store.",
-                cache.display()
+                path.display()
             );
         }
     } else if !quiet {
         println!(
             "Disposable cache at {}. Use --execute to prune it. Future materialization may need the remote store.",
-            cache.display()
+            path.display()
         );
     }
     Ok(())
