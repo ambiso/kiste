@@ -30,7 +30,7 @@ Run commands from the project root or a subdirectory. Kiste searches upward for 
 
 - `kiste status` reports clean, stale, modified, missing, untracked, deleted locally, and conflicting files. Use `--json` for scripts.
 - `kiste add PATH...` records those files or directories locally. A directory selection leaves any missing lockfile entries in place. Use `--to-remote` to publish the selected content before updating the lockfile.
-- `kiste push` publishes the current lockfile's content. It verifies files already in storage in parallel with up to four workers by default. Use `--jobs` to choose between 1 and 16 workers. Ctrl-C stops the push at the next safe point and releases the store lock. Push before sharing a lockfile that refers to newly added assets.
+- `kiste push` verifies existing files and publishes missing files in parallel with up to four workers by default. Use `--jobs` to choose between 1 and 16 workers. The overall progress bar counts distinct files after verification or publication. Ctrl-C stops the push at the next safe point and releases the store lock. Push before sharing a lockfile that refers to newly added assets.
 - `kiste rm PATH...` removes references and retains working files. Historical objects remain available.
 - `kiste sync --offline` uses the verified local cache. Use `--restore-missing` to restore locked files you deleted locally.
 - `kiste unprotect assets/path` makes a file or directory of assets independently writable before editing. It works offline and preserves local edits.

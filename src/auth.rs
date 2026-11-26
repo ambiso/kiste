@@ -2,6 +2,7 @@ use crate::{
     config::{Storage, normalize_server, url_path},
     fsutil,
     model::Hash,
+    transfers::suspend_display,
 };
 use anyhow::{Result, bail, ensure};
 use reqwest::{
@@ -330,10 +331,12 @@ pub fn trust(path: &Path, storage: &Storage, allow_prompt: bool, explicit: bool)
             allow_prompt && io::stdin().is_terminal() && io::stderr().is_terminal(),
             "storage has not been trusted. Review kiste.ncl and pass --trust-store"
         );
-        eprint!("Trust {target} for this project? [y/N] ");
-        io::stderr().flush()?;
         let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
+        suspend_display(|| {
+            eprint!("Trust {target} for this project? [y/N] ");
+            io::stderr().flush()?;
+            io::stdin().read_line(&mut answer)
+        })?;
         ensure!(
             matches!(answer.trim(), "y" | "Y" | "yes" | "YES"),
             "storage trust declined"
@@ -371,14 +374,17 @@ pub fn login(server: &Url, allow_http: bool, client: &Client) -> Result<Credenti
             && valid_login_endpoint(server, &login.poll.endpoint, "poll"),
         "Nextcloud returned a login URL outside the trusted installation"
     );
-    if open::that_detached(login.login.as_str()).is_err() {
-        eprintln!(
-            "Open this one-time Nextcloud browser login link: {}",
-            login.login
-        );
-    } else {
-        eprintln!("Approve Kiste in your browser. Press Ctrl+C to cancel.");
-    }
+    let opened_browser = open::that_detached(login.login.as_str()).is_ok();
+    suspend_display(|| {
+        if opened_browser {
+            eprintln!("Approve Kiste in your browser. Press Ctrl+C to cancel.");
+        } else {
+            eprintln!(
+                "Open this one-time Nextcloud browser login link: {}",
+                login.login
+            );
+        }
+    });
     let deadline = Instant::now() + Duration::from_secs(20 * 60);
     let mut interval = Duration::from_secs(1);
     loop {

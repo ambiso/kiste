@@ -16,6 +16,10 @@ use std::{
 
 static DISPLAY: LazyLock<MultiProgress> = LazyLock::new(MultiProgress::new);
 
+pub fn suspend_display<R>(f: impl FnOnce() -> R) -> R {
+    DISPLAY.suspend(f)
+}
+
 #[derive(Default)]
 pub struct TraceWriter(Vec<u8>);
 
@@ -26,7 +30,7 @@ impl Write for TraceWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         if !self.0.is_empty() {
-            DISPLAY.suspend(|| io::stderr().lock().write_all(&self.0))?;
+            suspend_display(|| io::stderr().lock().write_all(&self.0))?;
             self.0.clear();
         }
         Ok(())
@@ -124,6 +128,55 @@ fn add_file_bar(
 fn clear(row: &ProgressBar) {
     row.finish_and_clear();
     DISPLAY.remove(row);
+}
+
+pub struct PushProgress(Option<ProgressBar>);
+
+impl PushProgress {
+    pub fn new(quiet: bool) -> Self {
+        let row = (!quiet && io::stderr().is_terminal() && !DISPLAY.is_hidden()).then(|| {
+            let row = ProgressBar::hidden()
+                .with_style(style("Push · {msg}"))
+                .with_message("Preparing workspace");
+            DISPLAY.add(row.clone());
+            row.tick();
+            row
+        });
+        Self(row)
+    }
+
+    pub fn phase(&self, message: &'static str) {
+        if let Some(row) = &self.0 {
+            row.set_message(message);
+        }
+    }
+
+    pub fn set_total(&self, count: usize) {
+        if let Some(row) = &self.0 {
+            row.set_style(style(
+                "Push total [{wide_bar:.green/dim}] {pos}/{len} files · {msg}",
+            ));
+            row.set_length(count as u64);
+        }
+    }
+
+    pub fn complete_file(&self) {
+        if let Some(row) = &self.0 {
+            row.inc(1);
+        }
+    }
+
+    pub fn start_file(&self, path: &str, size: u64) -> Upload<'_> {
+        Upload::open(path, size, self.0.is_none(), self.0.as_ref(), None)
+    }
+}
+
+impl Drop for PushProgress {
+    fn drop(&mut self) {
+        if let Some(row) = &self.0 {
+            clear(row);
+        }
+    }
 }
 
 impl Transfers {

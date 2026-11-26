@@ -8,6 +8,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -149,8 +150,17 @@ impl Store for Local {
         let parent = path.parent().context("missing object parent")?;
         fs::create_dir_all(parent)?;
         let source = progress.body("Saving", bytes, bytes.len() as u64, raw_size);
-        fsutil::atomic_write(&path, source, false)?;
-        Ok(true)
+        match fsutil::atomic_write(&path, source, false) {
+            Ok(()) => Ok(true),
+            Err(err)
+                if err
+                    .downcast_ref::<tempfile::PersistError>()
+                    .is_some_and(|err| err.error.kind() == ErrorKind::AlreadyExists) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn lock(&self) -> Result<Option<Box<dyn Lease + '_>>> {

@@ -3,7 +3,7 @@ use crate::{
     fsutil,
     model::{CHUNK_LIMIT, Chunk, DESCRIPTOR_LIMIT, Descriptor, FILE_LIMIT, Hash},
     storage::{Kind, Lease, Object, Store},
-    transfers::{self, FileDownload, Transfers, Upload},
+    transfers::{self, FileDownload, PushProgress, Transfers, Upload},
 };
 use anyhow::{Context, Result, bail, ensure};
 use fastcdc::v2020::StreamCDC;
@@ -591,14 +591,14 @@ pub fn verify_published_file(
     store: &dyn Store,
     cache: &Cache,
     tick: &dyn Fn() -> Result<()>,
-    quiet: bool,
+    push: &PushProgress,
 ) -> Result<bool> {
     tick()?;
     let key = object(Kind::File, hash);
     let Some(existing) = store.get(key)? else {
         return Ok(false);
     };
-    let progress = Upload::new(path, Descriptor::parse(&existing)?.size, quiet);
+    let progress = push.start_file(path, Descriptor::parse(&existing)?.size);
     progress.phase("Verifying");
     verify_remote(
         store,
@@ -618,7 +618,7 @@ pub fn push_file(
     cache: &Cache,
     lease: Option<&dyn Lease>,
     tick: &dyn Fn() -> Result<()>,
-    quiet: bool,
+    push: &PushProgress,
 ) -> Result<()> {
     tick()?;
     let key = object(Kind::File, hash);
@@ -626,7 +626,7 @@ pub fn push_file(
         format!("cannot push {path:?}; restore the locked bytes and run kiste add again")
     })?;
     let descriptor = Descriptor::parse(&encoded)?;
-    let progress = Upload::new(path, descriptor.size, quiet);
+    let progress = push.start_file(path, descriptor.size);
     verify_file(
         hash,
         &descriptor,

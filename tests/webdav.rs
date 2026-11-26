@@ -346,6 +346,18 @@ impl ServerState {
                 }
             }
             "UNLOCK" => status(404),
+            "DELETE"
+                if target.contains("/objects/kiste-v1/tmp/")
+                    && get("if-match").is_empty()
+                    && self
+                        .nodes
+                        .get(target)
+                        .is_some_and(|node| node.token.is_none()) =>
+            {
+                // A publisher can clean up its own unused staging resource.
+                self.nodes.remove(target);
+                status(204)
+            }
             "DELETE" if exists => {
                 assert_eq!(get("if-match"), self.etag(target));
                 if target.contains("/objects/kiste-v1/tmp/") {
@@ -982,6 +994,48 @@ fn push_verifies_saved_files_in_parallel() {
     let server = fixture.server.state.lock().unwrap();
     assert!(server.overlapping_transfers);
     assert!(server.nodes.values().all(|node| node.token.is_none()));
+    assert_eq!(fs::read(lockfile).unwrap(), pinned);
+}
+
+#[test]
+fn push_publishes_files_with_shared_chunks_in_parallel() {
+    let fixture = Fixture::new(Locking::Real);
+    let config = fixture.root.join("kiste.ncl");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        text.replace("\"1 MiB\"", "\"1 KiB\"")
+            .replace("\"4 MiB\"", "\"1 KiB\"")
+            .replace("\"16 MiB\"", "\"1 KiB\""),
+    )
+    .unwrap();
+    let shared = vec![42; 1024];
+    for (name, suffix) in [("a", b'a'), ("b", b'b')] {
+        let mut data = shared.clone();
+        data.push(suffix);
+        fs::write(fixture.root.join("assets").join(name), data).unwrap();
+    }
+    fixture.ok(&["add", "assets"]);
+    let lockfile = fixture.root.join("kiste.lock");
+    let pinned = fs::read(&lockfile).unwrap();
+    fixture.server.state.lock().unwrap().hold_first = Some(TransferProbe::StagedPut);
+
+    fixture.ok(&["push", "--jobs", "2"]);
+    fixture.ok(&["verify", "--remote"]);
+
+    let server = fixture.server.state.lock().unwrap();
+    assert!(server.overlapping_transfers);
+    assert!(server.nodes.values().all(|node| node.token.is_none()));
+    assert!(
+        server.nodes.iter().all(|(path, node)| {
+            node.data.is_none() || !path.contains("/objects/kiste-v1/tmp/")
+        })
+    );
+    let chunks = server
+        .nodes
+        .iter()
+        .filter(|(path, node)| path.contains("/objects/kiste-v1/chunks/") && node.data.is_some());
+    assert_eq!(chunks.count(), 3);
     assert_eq!(fs::read(lockfile).unwrap(), pinned);
 }
 

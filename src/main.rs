@@ -111,7 +111,7 @@ enum Action {
     },
     /// Publish the files pinned by the current kiste.lock.
     Push {
-        #[arg(short = 'j', long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=16), help = "Maximum number of concurrent file verifications")]
+        #[arg(short = 'j', long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=16), help = "Maximum number of files to verify or publish concurrently")]
         jobs: u8,
     },
     /// Record existing files from a WebDAV collection in kiste.lock.
@@ -421,6 +421,8 @@ fn run(cli: Cli) -> Result<()> {
             "specify historical retention roots with --root or --git-ref"
         );
     }
+    let push_progress = matches!(&cli.command, Action::Push { .. })
+        .then(|| transfers::PushProgress::new(cli.quiet));
     let root = config::discover(&cwd, cli.project.as_deref())?;
     let exclusive_cache = matches!(
         &cli.command,
@@ -515,12 +517,19 @@ fn run(cli: Cli) -> Result<()> {
                 }
             })
             .context("install Ctrl-C handler")?;
+            let progress = push_progress.expect("push progress");
+            progress.phase("Connecting to storage");
             let result =
-                remote().and_then(|remote| workspace.push(remote, *jobs, &interrupted, cli.quiet));
+                remote().and_then(|remote| workspace.push(remote, *jobs, &interrupted, &progress));
+            drop(progress);
             if result.is_err() && interrupted.load(Ordering::Relaxed) {
                 return Err(PushInterrupted.into());
             }
-            result
+            result?;
+            if !cli.quiet {
+                eprintln!("Verified {} files in storage.", workspace.desired.len());
+            }
+            Ok(())
         }
         Action::Enroll {
             source,

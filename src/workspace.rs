@@ -11,7 +11,7 @@ use crate::{
     project_fs::{self, ProjectDir},
     state::{Baseline, Pending, State},
     storage::{Interrupted, Kind, Lease, Object, Store},
-    transfers::{self, ReadProgress, Transfers, Upload},
+    transfers::{self, PushProgress, ReadProgress, Transfers, Upload},
     worktrees::{self, Worktrees},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -161,7 +161,11 @@ fn release_publication_lock(lease: Option<Box<dyn Lease + '_>>) {
     if let Some(guard) = lease
         && let Err(err) = guard.release()
     {
-        eprintln!("WebDAV unlock could not be confirmed. The lease expires automatically. {err:#}");
+        transfers::suspend_display(|| {
+            eprintln!(
+                "WebDAV unlock could not be confirmed. The lease expires automatically. {err:#}"
+            );
+        });
     }
 }
 
@@ -333,7 +337,7 @@ impl Workspace {
         remote: &dyn Store,
         jobs: u8,
         interrupted: &AtomicBool,
-        quiet: bool,
+        progress: &PushProgress,
     ) -> Result<()> {
         let check_active = || {
             ensure!(!interrupted.load(Ordering::Relaxed), "push interrupted");
@@ -341,11 +345,13 @@ impl Workspace {
         };
         check_active()?;
         self.check_revision()?;
+        progress.phase("Acquiring storage lock");
         let lease = remote.lock()?;
         let guard = lease.as_deref();
         let cache = &self.state.cache;
         let result = (|| {
             check_active()?;
+            progress.phase("Preparing publication");
             remote.begin_publish(guard)?;
             let check_lease = || {
                 check_active()?;
@@ -361,44 +367,38 @@ impl Workspace {
                 .iter()
                 .filter_map(|(path, &hash)| unique.insert(hash).then_some((path.as_str(), hash)))
                 .collect();
-            let mut missing = BTreeMap::new();
+            progress.phase("Checking and publishing");
+            progress.set_total(files.len());
             transfers::parallel(
                 jobs,
                 files.into_iter(),
                 |(path, hash), cancelled| {
                     let check = || {
-                        ensure!(!cancelled.load(Ordering::Relaxed), "verification cancelled");
+                        ensure!(!cancelled.load(Ordering::Relaxed), "push cancelled");
                         check_lease()
                     };
-                    let present =
-                        verify_published_file(hash, path, remote, cache, &check, quiet)
-                            .with_context(|| format!("verify locked asset {path:?} in storage"))?;
-                    Ok((path, hash, present))
-                },
-                |(path, hash, present)| {
-                    if present {
-                        cache.acknowledge_push(hash)?;
-                    } else {
-                        missing.insert(path, hash);
+                    if !verify_published_file(hash, path, remote, cache, &check, progress)
+                        .with_context(|| format!("verify locked asset {path:?} in storage"))?
+                    {
+                        push_file(hash, path, remote, cache, guard, &check, progress)
+                            .with_context(|| format!("push locked asset {path:?}"))?;
                     }
+                    Ok(hash)
+                },
+                |hash| {
+                    cache.acknowledge_push(hash)?;
+                    progress.complete_file();
                     Ok(())
                 },
                 tick,
             )?;
-            for (path, hash) in missing {
-                tick()?;
-                push_file(hash, path, remote, cache, guard, &check_lease, quiet)
-                    .with_context(|| format!("push locked asset {path:?}"))?;
-                cache.acknowledge_push(hash)?;
-            }
             tick()
         })();
-        release_publication_lock(lease);
-        result?;
-        if !quiet {
-            eprintln!("Verified {} files in storage.", self.desired.len());
+        if lease.is_some() {
+            progress.phase("Releasing storage lock");
         }
-        Ok(())
+        release_publication_lock(lease);
+        result
     }
 
     pub fn enroll<'a>(
