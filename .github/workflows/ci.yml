@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependencies:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependency audit tools
+        run: |
+          rustup override set 1.98.1
+          cargo install --locked --version 0.21.0 cargo-deny
+          cargo install --locked --version 0.22.2 cargo-audit
+      - name: Run Cargo Deny
+        run: cargo deny --locked check
+      - name: Run Cargo Audit
+        if: success() || failure()
+        run: cargo audit --file Cargo.lock --deny unsound
+
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Rust
+        run: rustup override set 1.91.0
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Package Linux binary
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir artifacts
+          cp target/release/lode LICENSE artifacts/
+          cd artifacts
+          sha256sum lode > SHA256SUMS
+      - name: Package Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory artifacts
+          Copy-Item target/release/lode.exe, LICENSE artifacts/
+          $hash = (Get-FileHash artifacts/lode.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  lode.exe" | Set-Content -Encoding ascii artifacts/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lode-${{ matrix.os }}-x86_64
+          path: artifacts/
+          if-no-files-found: error

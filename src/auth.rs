@@ -1,0 +1,289 @@
+use crate::{
+    config::{normalize_server, url_path},
+    fsutil,
+    model::Hash,
+};
+use anyhow::{Result, bail, ensure};
+use reqwest::{
+    StatusCode,
+    blocking::{Client, Response},
+    redirect,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    io::{self, IsTerminal, Write},
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+use url::Url;
+
+const LOGIN_LIMIT: usize = 64 * 1024;
+pub const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Credentials {
+    pub server: Url,
+    pub login_name: String,
+    pub app_password: String,
+    #[serde(default)]
+    pub uid: Option<String>,
+}
+
+pub fn client() -> Result<Client> {
+    Ok(Client::builder()
+        .user_agent(concat!("lode/", env!("CARGO_PKG_VERSION")))
+        .redirect(redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(HTTP_TIMEOUT)
+        .build()?)
+}
+
+pub fn json<T: DeserializeOwned>(res: Response, context: &str) -> Result<T> {
+    serde_json::from_slice(&fsutil::read_limited(res, LOGIN_LIMIT)?)
+        .map_err(|_| anyhow::anyhow!("invalid {context} response"))
+}
+
+pub fn delay(response: &Response) -> Option<Duration> {
+    let value = response.headers().get("Retry-After")?.to_str().ok()?;
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    httpdate::parse_http_date(value)
+        .ok()?
+        .duration_since(std::time::SystemTime::now())
+        .ok()
+}
+
+fn valid_login_endpoint(server: &Url, endpoint: &Url, action: &str) -> bool {
+    let root = server.path().trim_end_matches('/');
+    let path = endpoint.path();
+    let plain = format!("{root}/login/v2/{action}");
+    let index = format!("{root}/index.php/login/v2/{action}");
+    endpoint.origin() == server.origin()
+        && endpoint.username().is_empty()
+        && endpoint.password().is_none()
+        && endpoint.query().is_none()
+        && endpoint.fragment().is_none()
+        && if action == "poll" {
+            path == plain || path == index
+        } else {
+            path.starts_with(&plain) || path.starts_with(&index)
+        }
+}
+
+impl Credentials {
+    fn validate(&mut self, expected: &Url, allow_http: bool) -> Result<()> {
+        normalize_server(&mut self.server, allow_http)?;
+        ensure!(
+            self.server == *expected,
+            "credential server differs from the trusted Nextcloud server"
+        );
+        ensure!(
+            !self.login_name.is_empty()
+                && !self.login_name.contains(':')
+                && !self.login_name.chars().any(char::is_control)
+                && !self.app_password.is_empty(),
+            "invalid Nextcloud credentials"
+        );
+        if let Some(uid) = &self.uid {
+            ensure!(
+                !uid.is_empty()
+                    && uid != "."
+                    && uid != ".."
+                    && !uid.contains(['/', '\\'])
+                    && !uid.chars().any(char::is_control),
+                "invalid DAV user ID"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn from_stdin(server: &Url, allow_http: bool, client: &Client) -> Result<Self> {
+        let bytes = fsutil::read_limited(io::stdin().lock(), LOGIN_LIMIT)?;
+        let mut creds: Self = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid credentials JSON on stdin"))?;
+        creds.validate(server, allow_http)?;
+        creds.resolve_uid(client, allow_http)?;
+        Ok(creds)
+    }
+
+    fn resolve_uid(&mut self, client: &Client, allow_http: bool) -> Result<()> {
+        if self.uid.is_none() {
+            #[derive(Deserialize)]
+            struct CurrentUser {
+                ocs: Ocs,
+            }
+            #[derive(Deserialize)]
+            struct Ocs {
+                data: User,
+            }
+            #[derive(Deserialize)]
+            struct User {
+                id: String,
+            }
+            let mut url = url_path(&self.server, ["ocs", "v2.php", "cloud", "user"]);
+            url.set_query(Some("format=json"));
+            let res = client
+                .get(url)
+                .header("OCS-APIRequest", "true")
+                .basic_auth(&self.login_name, Some(&self.app_password))
+                .send()
+                .map_err(|e| e.without_url())?;
+            ensure!(
+                res.status() == StatusCode::OK,
+                "Nextcloud user lookup returned HTTP {}; check the app password and account",
+                res.status().as_u16()
+            );
+            self.uid = Some(
+                json::<CurrentUser>(res, "Nextcloud user lookup")?
+                    .ocs
+                    .data
+                    .id,
+            );
+        }
+        self.validate(&self.server.clone(), allow_http)
+    }
+}
+
+fn entry(server: &Url) -> Result<keyring::Entry> {
+    Ok(keyring::Entry::new(
+        "lode-nextcloud",
+        &Hash::bytes(server.as_str().as_bytes()).to_string(),
+    )?)
+}
+
+pub fn stored(server: &Url, allow_http: bool) -> Result<Option<Credentials>> {
+    match entry(server)?.get_password() {
+        Ok(value) => {
+            let mut creds: Credentials = serde_json::from_str(&value)
+                .map_err(|_| anyhow::anyhow!("invalid credentials in the system vault"))?;
+            creds.validate(server, allow_http)?;
+            ensure!(
+                creds.uid.is_some(),
+                "replace the incomplete system vault entry with lode login"
+            );
+            Ok(Some(creds))
+        }
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(_) => {
+            bail!("cannot read the system credential vault; unlock it or use --credentials-stdin")
+        }
+    }
+}
+
+pub fn logout(server: &Url) -> Result<()> {
+    match entry(server)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => bail!("could not remove the credential from the system vault"),
+    }
+}
+
+pub fn trust(
+    path: &Path,
+    identity: &str,
+    server: &Url,
+    directory: &str,
+    allow_prompt: bool,
+    explicit: bool,
+) -> Result<()> {
+    if fsutil::check_path(path)?.is_some() {
+        let recorded = fsutil::read(path, 128 * 1024)?;
+        if recorded == identity.as_bytes() {
+            return Ok(());
+        }
+    }
+    if !explicit {
+        ensure!(
+            allow_prompt && io::stdin().is_terminal() && io::stderr().is_terminal(),
+            "Nextcloud storage has not been trusted; review lode.ncl and pass --trust-store"
+        );
+        eprint!("Trust Nextcloud {server} and folder {directory:?} for this project? [y/N] ");
+        io::stderr().flush()?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        ensure!(
+            matches!(answer.trim(), "y" | "Y" | "yes" | "YES"),
+            "storage trust declined"
+        );
+    }
+    fsutil::atomic_write(path, identity.as_bytes(), true)
+}
+
+pub fn login(server: &Url, allow_http: bool, client: &Client) -> Result<Credentials> {
+    ensure!(
+        io::stdin().is_terminal() && io::stderr().is_terminal(),
+        "browser login requires a terminal; use --credentials-stdin for CI"
+    );
+    #[derive(Deserialize)]
+    struct Flow {
+        login: Url,
+        poll: Poll,
+    }
+    #[derive(Deserialize)]
+    struct Poll {
+        endpoint: Url,
+        token: String,
+    }
+
+    let endpoint = url_path(server, ["index.php", "login", "v2"]);
+    let response = client.post(endpoint).send().map_err(|e| e.without_url())?;
+    ensure!(
+        response.status() == StatusCode::OK,
+        "Nextcloud Login Flow v2 returned HTTP {}",
+        response.status().as_u16()
+    );
+    let login: Flow = json(response, "Nextcloud login")?;
+    ensure!(
+        valid_login_endpoint(server, &login.login, "flow/")
+            && valid_login_endpoint(server, &login.poll.endpoint, "poll"),
+        "Nextcloud returned a login URL outside the trusted installation"
+    );
+    if open::that_detached(login.login.as_str()).is_err() {
+        eprintln!(
+            "Open this one-time Nextcloud browser login link: {}",
+            login.login
+        );
+    } else {
+        eprintln!("Approve Lode in your browser. Press Ctrl+C to cancel.");
+    }
+    let deadline = Instant::now() + Duration::from_secs(20 * 60);
+    let mut interval = Duration::from_secs(1);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            remaining > interval,
+            "Nextcloud login expired; run lode login again"
+        );
+        thread::sleep(interval);
+        let response = match client
+            .post(login.poll.endpoint.clone())
+            .form(&[("token", &login.poll.token)])
+            .timeout(HTTP_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())))
+            .send()
+        {
+            Ok(response) => response,
+            Err(err) if err.is_timeout() || err.is_connect() => {
+                interval = Duration::from_secs(3);
+                continue;
+            }
+            Err(err) => return Err(err.without_url().into()),
+        };
+        match response.status() {
+            StatusCode::OK => {
+                let mut creds: Credentials = json(response, "Nextcloud credentials")?;
+                creds.validate(server, allow_http)?;
+                creds.resolve_uid(client, allow_http)?;
+                let encoded = serde_json::to_string(&creds)?;
+                entry(server)?.set_password(&encoded).map_err(|_| anyhow::anyhow!("cannot save to the system credential vault; unlock it or use --credentials-stdin"))?;
+                return Ok(creds);
+            }
+            StatusCode::NOT_FOUND => interval = Duration::from_secs(2),
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
+                interval = delay(&response).unwrap_or(Duration::from_secs(5));
+            }
+            status => bail!("Nextcloud login poll returned HTTP {}", status.as_u16()),
+        }
+    }
+}

@@ -1,0 +1,599 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+const ROOT: &str = "/remote.php/dav/files/owner/Shared%20assets";
+const GUARD: &str = "lode-maintenance-lock";
+const STAMP: &str = "lode-publication-stamp";
+const LAST_MODIFIED: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Locking {
+    Real,
+    Unsupported,
+    Fake,
+    Unfenced,
+    Forbidden,
+}
+
+struct Resource {
+    data: Option<Vec<u8>>,
+    etag: usize,
+    token: Option<String>,
+}
+
+struct ServerState {
+    nodes: BTreeMap<String, Resource>,
+    sequence: usize,
+    locking: Locking,
+    drop_delete_response: bool,
+    corrupt_listing: bool,
+    expired_request: Option<(PathBuf, Vec<u8>)>,
+    intervening_add: bool,
+    lock_count: usize,
+    refresh_count: usize,
+    successful_deletes: Vec<String>,
+    guarded_deletes: usize,
+}
+
+struct Request {
+    method: String,
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+struct Server {
+    url: String,
+    state: Arc<Mutex<ServerState>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+type Response = (u16, Vec<(&'static str, String)>, Vec<u8>);
+
+fn status(code: u16) -> Response {
+    (code, Vec::new(), Vec::new())
+}
+
+fn request(socket: &mut TcpStream) -> Request {
+    let mut socket = BufReader::new(socket);
+    let mut line = String::new();
+    socket.read_line(&mut line).unwrap();
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap().to_owned();
+    let path = parts.next().unwrap().to_owned();
+    let mut headers = BTreeMap::new();
+    loop {
+        line.clear();
+        socket.read_line(&mut line).unwrap();
+        if line.trim().is_empty() {
+            break;
+        }
+        let (key, value) = line.split_once(':').unwrap();
+        headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
+    }
+    let length = headers
+        .get("content-length")
+        .map_or(0, |len| len.parse::<usize>().unwrap());
+    let mut body = vec![0; length];
+    socket.read_exact(&mut body).unwrap();
+    Request {
+        method,
+        path,
+        headers,
+        body,
+    }
+}
+
+impl ServerState {
+    fn insert(&mut self, path: &str, data: Option<Vec<u8>>) {
+        self.sequence += 1;
+        self.nodes.insert(
+            path.to_owned(),
+            Resource {
+                data,
+                etag: self.sequence,
+                token: None,
+            },
+        );
+    }
+
+    fn etag(&self, path: &str) -> String {
+        format!("\"{}\"", self.nodes[path].etag)
+    }
+
+    fn lock_response(&self, token: &str) -> Response {
+        let body = format!(
+            "<d:prop xmlns:d=\"DAV:\"><d:lockdiscovery><d:activelock><d:lockscope><d:exclusive/></d:lockscope><d:locktype><d:write/></d:locktype><d:timeout>Second-35</d:timeout><d:locktoken><d:href>{token}</d:href></d:locktoken></d:activelock></d:lockdiscovery></d:prop>"
+        );
+        (
+            200,
+            vec![("Lock-Token", format!("<{token}>"))],
+            body.into_bytes(),
+        )
+    }
+
+    fn list(&self, request: &Request) -> Response {
+        let mut body = String::from("<d:multistatus xmlns:d=\"DAV:\">");
+        let target = &request.path;
+        let depth_one = request.headers.get("depth").is_some_and(|v| v == "1");
+        for (path, node) in &self.nodes {
+            if path != target
+                && !(depth_one
+                    && path
+                        .strip_prefix(target)
+                        .and_then(|s| s.strip_prefix('/'))
+                        .is_some_and(|s| !s.contains('/')))
+            {
+                continue;
+            }
+            let (kind, length) = match &node.data {
+                Some(data) => (
+                    "",
+                    format!("<d:getcontentlength>{}</d:getcontentlength>", data.len()),
+                ),
+                None => ("<d:collection/>", String::new()),
+            };
+            let etag = self.etag(path);
+            body.push_str(&format!("<d:response><d:href>{path}</d:href><d:propstat><d:prop><d:resourcetype>{kind}</d:resourcetype>{length}<d:getlastmodified>{LAST_MODIFIED}</d:getlastmodified><d:getetag>{etag}</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"));
+        }
+        if self.corrupt_listing && depth_one {
+            body.push_str("<d:response><d:href>/different-root</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response>");
+        }
+        body.push_str("</d:multistatus>");
+        (207, Vec::new(), body.into_bytes())
+    }
+
+    fn respond(&mut self, request: Request) -> Option<Response> {
+        let target = &request.path;
+        let get = |header: &str| {
+            request
+                .headers
+                .get(header)
+                .map(String::as_str)
+                .unwrap_or_default()
+        };
+        let exists = self.nodes.contains_key(target);
+        let response = match request.method.as_str() {
+            "GET" => {
+                if let Some(data) = self.nodes.get(target).and_then(|node| node.data.clone()) {
+                    (200, Vec::new(), data)
+                } else {
+                    status(404)
+                }
+            }
+            "PROPFIND" if exists => self.list(&request),
+            "PROPFIND" => status(404),
+            "MKCOL" if exists => status(405),
+            "MKCOL" => {
+                self.insert(target, None);
+                status(201)
+            }
+            "PUT" if target.ends_with(STAMP) => {
+                if matches!(self.locking, Locking::Real | Locking::Unfenced) {
+                    let guard = &self.nodes[&format!("{ROOT}/objects/v1/{GUARD}")];
+                    assert!(get("if").contains(guard.token.as_ref().unwrap()));
+                }
+                self.insert(target, Some(request.body));
+                status(if exists { 204 } else { 201 })
+            }
+            "PUT" if exists => status(412),
+            "PUT" => {
+                assert_eq!(get("if-none-match"), "*");
+                self.insert(target, Some(request.body));
+                status(201)
+            }
+            "MOVE" => {
+                assert_eq!(get("overwrite"), "F");
+                if matches!(self.locking, Locking::Real | Locking::Unfenced) {
+                    let guard = &self.nodes[&format!("{ROOT}/objects/v1/{GUARD}")];
+                    assert!(get("if").contains(guard.token.as_ref().unwrap()));
+                }
+                let destination = url::Url::parse(get("destination")).unwrap();
+                if self.nodes.contains_key(destination.path()) {
+                    status(412)
+                } else {
+                    let entry = self.nodes.remove(target).unwrap();
+                    self.nodes.insert(destination.path().to_owned(), entry);
+                    status(201)
+                }
+            }
+            "LOCK" => {
+                self.lock_count += 1;
+                match self.locking {
+                    Locking::Unsupported => status(405),
+                    Locking::Fake => status(200),
+                    Locking::Forbidden => status(403),
+                    Locking::Real | Locking::Unfenced if !exists => status(412),
+                    Locking::Real | Locking::Unfenced => {
+                        let node = &self.nodes[target];
+                        if let Some(token) = &node.token {
+                            if request.body.is_empty() && get("if") == format!("(<{token}>)") {
+                                self.refresh_count += 1;
+                                self.lock_response(token)
+                            } else {
+                                status(423)
+                            }
+                        } else if get("if-match") == "*" || get("if-match") == self.etag(target) {
+                            self.sequence += 1;
+                            let token = format!("opaquelocktoken:fixture-{}", self.sequence);
+                            let node = self.nodes.get_mut(target).unwrap();
+                            node.token = Some(token.clone());
+                            node.etag = self.sequence;
+                            self.lock_response(&token)
+                        } else {
+                            status(412)
+                        }
+                    }
+                }
+            }
+            "UNLOCK" if exists => {
+                let node = self.nodes.get_mut(target).unwrap();
+                if node
+                    .token
+                    .as_ref()
+                    .is_some_and(|token| get("lock-token") == format!("<{token}>"))
+                {
+                    node.token = None;
+                    status(204)
+                } else {
+                    status(412)
+                }
+            }
+            "UNLOCK" => status(404),
+            "DELETE" if exists => {
+                assert_eq!(get("if-match"), self.etag(target));
+                if target.contains("/objects/v1/tmp/") {
+                    if self.locking == Locking::Real {
+                        let guard = &self.nodes[&format!("{ROOT}/objects/v1/{GUARD}")];
+                        let candidate = &self.nodes[target];
+                        assert!(get("if").contains(candidate.token.as_ref().unwrap()));
+                        if !get("if").contains(guard.token.as_ref().unwrap()) {
+                            return Some(status(412));
+                        }
+                    }
+                    self.nodes.remove(target);
+                    return Some(status(204));
+                }
+                if self.locking == Locking::Real {
+                    let guard = &self.nodes[&format!("{ROOT}/objects/v1/{GUARD}")];
+                    let candidate = &self.nodes[target];
+                    assert!(get("if").contains(guard.token.as_ref().unwrap()));
+                    assert!(get("if").contains(candidate.token.as_ref().unwrap()));
+                    if let Some((new_root, bytes)) = self.expired_request.take() {
+                        for node in self.nodes.values_mut() {
+                            node.token = None;
+                        }
+                        fs::write(new_root, bytes).unwrap();
+                        return Some(status(412));
+                    }
+                    if self.intervening_add {
+                        self.intervening_add = false;
+                        for node in self.nodes.values_mut() {
+                            node.token = None;
+                        }
+                        let stamp = uuid::Uuid::new_v4().to_string().into_bytes();
+                        self.insert(&format!("{ROOT}/objects/v1/{STAMP}"), Some(stamp));
+                        return Some(status(412));
+                    }
+                    self.guarded_deletes += 1;
+                }
+                self.nodes.remove(target);
+                self.successful_deletes.push(target.clone());
+                if self.drop_delete_response {
+                    self.drop_delete_response = false;
+                    return None;
+                }
+                status(204)
+            }
+            "DELETE" => status(404),
+            _ => panic!("unexpected request: {} {target}", request.method),
+        };
+        Some(response)
+    }
+}
+
+impl Server {
+    fn new(locking: Locking) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut initial = ServerState {
+            nodes: BTreeMap::new(),
+            sequence: 0,
+            locking,
+            drop_delete_response: false,
+            corrupt_listing: false,
+            expired_request: None,
+            intervening_add: false,
+            lock_count: 0,
+            refresh_count: 0,
+            successful_deletes: Vec::new(),
+            guarded_deletes: 0,
+        };
+        initial.insert(ROOT, None);
+        let state = Arc::new(Mutex::new(initial));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_state = state.clone();
+        let server_stop = stop.clone();
+        let thread = thread::spawn(move || {
+            while !server_stop.load(Ordering::Relaxed) {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(err) => panic!("{err}"),
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                if let Some((status, headers, body)) =
+                    server_state.lock().unwrap().respond(request(&mut stream))
+                {
+                    let mut response = format!(
+                        "HTTP/1.1 {status} Mock\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        body.len()
+                    );
+                    for (name, value) in headers {
+                        response.push_str(&format!("{name}: {value}\r\n"));
+                    }
+                    response.push_str("\r\n");
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.write_all(&body);
+                }
+            }
+        });
+        Self {
+            url,
+            state,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    history: PathBuf,
+    state: PathBuf,
+    server: Server,
+}
+
+impl Fixture {
+    fn new(mode: Locking) -> Self {
+        let server = Server::new(mode);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let history = tmp.path().join("history");
+        let state = tmp.path().join("state");
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::create_dir(&history).unwrap();
+        let fixture = Self {
+            _tmp: tmp,
+            root,
+            history,
+            state,
+            server,
+        };
+        fixture.ok(&[
+            "init",
+            "nextcloud",
+            "--server",
+            &fixture.server.url,
+            "--remote-directory",
+            "Shared assets",
+        ]);
+        fixture
+    }
+
+    fn lode(&self, args: &[&str]) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_lode"))
+            .current_dir(&self.root)
+            .env("XDG_CACHE_HOME", self.state.join("cache"))
+            .env("XDG_DATA_HOME", self.state.join("data"))
+            .env("LOCALAPPDATA", &self.state)
+            .env("APPDATA", &self.state)
+            .args([
+                "--allow-local-http",
+                "--non-interactive",
+                "--trust-store",
+                "--credentials-stdin",
+            ])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let credentials = serde_json::json!({
+            "server": self.server.url, "loginName": "owner", "appPassword": "fixture-only", "uid": "owner",
+        });
+        // Local commands can exit without reading stdin.
+        let _ = serde_json::to_writer(child.stdin.take().unwrap(), &credentials);
+        child.wait_with_output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> Output {
+        let output = self.lode(args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    fn add_and_remove_orphan(&self) {
+        fs::write(self.root.join("assets/live"), b"shared and historical").unwrap();
+        self.ok(&["add", "assets/live"]);
+        fs::copy(self.root.join("lode.ncl"), self.history.join("lode.ncl")).unwrap();
+        fs::copy(self.root.join("lode.lock"), self.history.join("lode.lock")).unwrap();
+        fs::write(self.root.join("assets/orphan"), b"gone from history").unwrap();
+        self.ok(&["add", "assets/orphan"]);
+        fs::copy(self.root.join("lode.lock"), self.history.join("both.lock")).unwrap();
+        self.ok(&["rm", "assets/live", "assets/orphan"]);
+    }
+
+    fn gc(&self, extra: &[&str]) -> Output {
+        let lock = self.history.join(Path::new("lode.lock"));
+        let mut args = vec![
+            "gc",
+            "--remote",
+            "--root",
+            lock.to_str().unwrap(),
+            "--execute",
+            "--maintenance",
+        ];
+        args.extend_from_slice(extra);
+        self.lode(&args)
+    }
+}
+
+#[test]
+fn abandoned_delete_response_reacquires_locks_and_replans() {
+    let fixture = Fixture::new(Locking::Real);
+    fixture.add_and_remove_orphan();
+    fixture.server.state.lock().unwrap().drop_delete_response = true;
+    let result = fixture.gc(&[]);
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{error}");
+    assert!(error.contains("fresh lock and mark phase"), "{error}");
+    let state = fixture.server.state.lock().unwrap();
+    assert_eq!(state.successful_deletes.len(), 2);
+    assert!(state.successful_deletes[0].contains("/objects/v1/files/"));
+    assert!(state.successful_deletes[1].contains("/objects/v1/chunks/"));
+    assert_eq!(state.guarded_deletes, 2);
+    assert!(state.refresh_count > 0);
+    assert!(state.nodes.values().all(|node| node.token.is_none()));
+    assert_eq!(
+        state
+            .nodes
+            .iter()
+            .filter(|(key, node)| key.contains("/objects/v1/files/") && node.data.is_some())
+            .count(),
+        1
+    );
+    assert_eq!(
+        state
+            .nodes
+            .iter()
+            .filter(|(key, node)| key.contains("/objects/v1/chunks/") && node.data.is_some())
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn unsupported_and_fake_locks_require_the_override() {
+    for mode in [Locking::Unsupported, Locking::Fake, Locking::Unfenced] {
+        let fixture = Fixture::new(mode);
+        fixture.add_and_remove_orphan();
+        let result = fixture.gc(&[]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("--allow-unlocked"));
+        assert!(
+            fixture
+                .server
+                .state
+                .lock()
+                .unwrap()
+                .successful_deletes
+                .is_empty()
+        );
+        let result = fixture.gc(&["--allow-unlocked"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let state = fixture.server.state.lock().unwrap();
+        assert_eq!(state.successful_deletes.len(), 2);
+        assert_eq!(state.guarded_deletes, 0);
+        assert!(state.lock_count >= 4);
+    }
+}
+
+#[test]
+fn lock_permission_errors_and_incomplete_listings_fail_closed() {
+    let fixture = Fixture::new(Locking::Real);
+    fixture.add_and_remove_orphan();
+    fixture.server.state.lock().unwrap().locking = Locking::Forbidden;
+    let result = fixture.gc(&["--allow-unlocked"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("HTTP 403"));
+    {
+        let mut state = fixture.server.state.lock().unwrap();
+        assert!(state.successful_deletes.is_empty());
+        state.locking = Locking::Real;
+        state.corrupt_listing = true;
+    }
+    let result = fixture.gc(&[]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("failed resource"));
+    assert!(
+        fixture
+            .server
+            .state
+            .lock()
+            .unwrap()
+            .successful_deletes
+            .is_empty()
+    );
+}
+
+#[test]
+fn rejected_stale_delete_rechecks_roots_published_during_disconnection() {
+    let fixture = Fixture::new(Locking::Real);
+    fixture.add_and_remove_orphan();
+    let newly_retained = fs::read(fixture.history.join("both.lock")).unwrap();
+    fixture.server.state.lock().unwrap().expired_request =
+        Some((fixture.history.join("lode.lock"), newly_retained));
+    let result = fixture.gc(&[]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("WebDAV rejected an expired lock"),
+        "{stderr}"
+    );
+    let state = fixture.server.state.lock().unwrap();
+    assert!(state.expired_request.is_none());
+    assert!(state.successful_deletes.is_empty());
+    assert!(state.nodes.values().all(|node| node.token.is_none()));
+}
+
+#[test]
+fn intervening_publication_requires_a_fresh_retention_scope() {
+    let fixture = Fixture::new(Locking::Real);
+    fixture.add_and_remove_orphan();
+    fixture.server.state.lock().unwrap().intervening_add = true;
+    let result = fixture.gc(&[]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "{stderr}");
+    assert!(stderr.contains("refresh all retention roots"), "{stderr}");
+    let state = fixture.server.state.lock().unwrap();
+    assert!(!state.intervening_add);
+    assert!(state.successful_deletes.is_empty());
+    assert!(state.nodes.values().all(|node| node.token.is_none()));
+}

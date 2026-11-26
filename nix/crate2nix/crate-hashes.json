@@ -1,0 +1,5 @@
+{
+  "git+https://github.com/nickel-lang/nickel?rev=2156fc45d6ffd79aad0f9c199713a59b82d43306#nickel-lang-core@0.19.0": "1is86wgcdzpriw2dhyv1cc5hk6pj8456gnygcbqqkfnhha2yvxfs",
+  "git+https://github.com/nickel-lang/nickel?rev=2156fc45d6ffd79aad0f9c199713a59b82d43306#nickel-lang-parser@0.4.0": "1is86wgcdzpriw2dhyv1cc5hk6pj8456gnygcbqqkfnhha2yvxfs",
+  "git+https://github.com/nickel-lang/nickel?rev=2156fc45d6ffd79aad0f9c199713a59b82d43306#nickel-lang-vector@0.2.0": "1is86wgcdzpriw2dhyv1cc5hk6pj8456gnygcbqqkfnhha2yvxfs"
+}

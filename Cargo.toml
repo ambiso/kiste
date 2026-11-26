@@ -1,0 +1,51 @@
+[package]
+name = "lode"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+license = "EUPL-1.2"
+description = "Content-addressed assets for version-controlled projects"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+directories = "6"
+fastcdc = "=4.0.1"
+fs2 = "0.4"
+hex = "0.4"
+httpdate = "1"
+open = "5"
+# Includes upstream fixes for the vector and numeric dependencies.
+nickel-lang-core = { version = "=0.19.0", git = "https://github.com/nickel-lang/nickel", rev = "2156fc45d6ffd79aad0f9c199713a59b82d43306", default-features = false }
+percent-encoding = "2"
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls-native-roots", "system-proxy", "json"] }
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.11", default-features = false }
+tempfile = "3"
+unicode-normalization = "0.1"
+url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+zstd = { version = "0.13", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6.3", features = ["async-secret-service", "async-io", "crypto-rust"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", features = ["apple-native"] }
+
+[patch.crates-io]
+# Nickel uses this dependency for YAML output. Remove the adapter when Nickel switches writers.
+serde_yaml = { path = "patches/serde-yaml" }
+
+# Match Nickel's profiles for generating the grammar from its Git source.
+[profile.dev.package.lalrpop]
+opt-level = 3
+
+[profile.release.package.lalrpop]
+opt-level = 3

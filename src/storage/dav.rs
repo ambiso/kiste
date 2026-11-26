@@ -1,0 +1,998 @@
+use super::{Interrupted, Kind, Lease, Listed, Object, Store};
+use crate::{
+    auth::{self, Credentials, HTTP_TIMEOUT},
+    config::url_path,
+    fsutil,
+    model::{CHUNK_LIMIT, DESCRIPTOR_LIMIT, Hash},
+};
+use anyhow::{Context, Result, ensure};
+use percent_encoding::percent_decode_str;
+use reqwest::{
+    Method, StatusCode, Url,
+    blocking::{Client, RequestBuilder, Response},
+    header,
+};
+use roxmltree::{Document, Node};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+use uuid::Uuid;
+
+const XML_LIMIT: usize = 32 * 1024 * 1024;
+const LEASE_REQUEST: &str = "Second-90";
+const LEASE_MARGIN: Duration = Duration::from_secs(25);
+const PROPERTIES: &str = r#"<?xml version="1.0"?>
+<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/>
+<d:getlastmodified/><d:getetag/></d:prop></d:propfind>"#;
+const GUARD_FILE: &str = "lode-maintenance-lock";
+const PUBLICATION_STAMP: &str = "lode-publication-stamp";
+const GUARD_CONTENT: &[u8] = b"lode store coordination v1\n";
+
+pub struct Dav {
+    client: Client,
+    credentials: Credentials,
+    base: Url,
+    collections: RefCell<BTreeSet<String>>,
+}
+
+struct DavLease<'a> {
+    dav: &'a Dav,
+    url: Url,
+    token: String,
+    expires: Cell<Instant>,
+    released: Cell<bool>,
+}
+
+#[derive(Debug)]
+struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("WebDAV resource is locked by another operation; wait for it to finish or for its lease to expire")
+    }
+}
+
+impl std::error::Error for Busy {}
+
+pub fn is_busy(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Busy>().is_some()
+}
+
+impl Dav {
+    pub fn new(client: Client, credentials: Credentials, directory: &str) -> Result<Self> {
+        let uid = credentials.uid.as_ref().context("missing DAV user ID")?;
+        let base = url_path(
+            &credentials.server,
+            ["remote.php", "dav", "files", uid]
+                .into_iter()
+                .chain(directory.split('/')),
+        );
+        Ok(Self {
+            client,
+            credentials,
+            base,
+            collections: RefCell::new(BTreeSet::new()),
+        })
+    }
+
+    fn request(&self, method: &str, url: &Url) -> RequestBuilder {
+        self.client
+            .request(
+                Method::from_bytes(method.as_bytes()).expect("static DAV method"),
+                url.clone(),
+            )
+            .basic_auth(
+                &self.credentials.login_name,
+                Some(&self.credentials.app_password),
+            )
+    }
+
+    fn send(request: RequestBuilder, action: &str) -> Result<Response> {
+        let response = request.send().map_err(|err| {
+            let err = err.without_url();
+            if err.is_timeout() || err.is_connect() || err.is_request() || err.is_body() {
+                Interrupted(format!("{action}: WebDAV connection interrupted ({err})")).into()
+            } else {
+                anyhow::Error::from(err).context(action.to_owned())
+            }
+        })?;
+        if matches!(
+            response.status().as_u16(),
+            408 | 429 | 500 | 502 | 503 | 504
+        ) {
+            if let Some(delay) = auth::delay(&response) {
+                ensure!(
+                    delay <= Duration::from_secs(30),
+                    "{action}: HTTP {}; server requests a later retry",
+                    response.status().as_u16()
+                );
+                thread::sleep(delay);
+            }
+            return Err(Interrupted(format!(
+                "{action}: temporary WebDAV HTTP {}",
+                response.status().as_u16()
+            ))
+            .into());
+        }
+        Ok(response)
+    }
+
+    fn response_bytes(response: Response, limit: usize) -> Result<Vec<u8>> {
+        let expected = response.content_length();
+        let bytes = fsutil::read_limited(response, limit).map_err(|err| {
+            if err.downcast_ref::<std::io::Error>().is_some() {
+                Interrupted("WebDAV response body was interrupted".into()).into()
+            } else {
+                err
+            }
+        })?;
+        if expected.is_some_and(|size| size != bytes.len() as u64) {
+            return Err(Interrupted("WebDAV response length changed in transit".into()).into());
+        }
+        Ok(bytes)
+    }
+
+    fn failure(action: &str, status: StatusCode) -> anyhow::Error {
+        let advice = match status.as_u16() {
+            401 => "check the Nextcloud login or app password",
+            403 => "check permissions for the shared folder",
+            404 => "check the share mount and object path",
+            409 => "check the destination collection",
+            412 => "the resource or lock changed; start the operation again",
+            423 => return Busy.into(),
+            507 => "free space or increase the server storage quota",
+            301..=399 => "configure the canonical Nextcloud URL; redirects are disabled",
+            _ => "check the WebDAV server configuration",
+        };
+        anyhow::anyhow!("{action}: HTTP {} ({advice})", status.as_u16())
+    }
+
+    fn retry_read<T>(mut request: impl FnMut() -> Result<T>) -> Result<T> {
+        for delay in [1, 2] {
+            match request() {
+                Err(err) if err.downcast_ref::<Interrupted>().is_some() => {
+                    thread::sleep(Duration::from_secs(delay))
+                }
+                result => return result,
+            }
+        }
+        request()
+    }
+
+    fn get_url(&self, url: &Url, limit: usize) -> Result<Option<Vec<u8>>> {
+        Self::retry_read(|| {
+            let response = Self::send(
+                self.request("GET", url)
+                    .header(header::CACHE_CONTROL, "no-cache"),
+                "read object",
+            )?;
+            match response.status() {
+                StatusCode::OK => Ok(Some(Self::response_bytes(response, limit)?)),
+                StatusCode::NOT_FOUND => Ok(None),
+                status => Err(Self::failure("read object", status)),
+            }
+        })
+    }
+
+    fn mkcol(&self, parts: &[String]) -> Result<()> {
+        for n in 1..=parts.len() {
+            let url = url_path(&self.base, &parts[..n]);
+            if self.collections.borrow().contains(url.as_str()) {
+                continue;
+            }
+            let response = Self::send(self.request("MKCOL", &url), "create object collection")?;
+            match response.status() {
+                StatusCode::CREATED => {}
+                StatusCode::METHOD_NOT_ALLOWED => {
+                    ensure!(
+                        self.list(&url, false)?
+                            .is_some_and(|entries| entries[0].collection),
+                        "MKCOL returned 405 and the path is not a readable collection"
+                    );
+                }
+                status => return Err(Self::failure("create object collection", status)),
+            }
+            self.collections.borrow_mut().insert(url.to_string());
+        }
+        Ok(())
+    }
+
+    fn ensure_guard_resource(&self) -> Result<Url> {
+        let directory = ["objects".to_owned(), "v1".to_owned()];
+        let guard = url_path(&self.base, ["objects", "v1", GUARD_FILE]);
+        if self.get_url(&guard, 256)?.is_none() {
+            self.mkcol(&directory)?;
+            let res = Self::send(
+                self.request("PUT", &guard)
+                    .header(header::IF_NONE_MATCH, "*")
+                    .body(GUARD_CONTENT),
+                "create store lock resource",
+            )?;
+            match res.status() {
+                StatusCode::CREATED
+                | StatusCode::OK
+                | StatusCode::NO_CONTENT
+                | StatusCode::PRECONDITION_FAILED => {}
+                status => return Err(Self::failure("create store lock resource", status)),
+            }
+        }
+        ensure!(
+            self.get_url(&guard, 256)?.as_deref() == Some(GUARD_CONTENT),
+            "unexpected content in the store lock resource"
+        );
+        Ok(guard)
+    }
+
+    fn request_lock(&self, url: &Url, etag: &str) -> Result<(Response, Instant)> {
+        let owner = format!("urn:uuid:{}", Uuid::new_v4());
+        let lock_info = format!(
+            r#"<d:lockinfo xmlns:d="DAV:"><d:lockscope><d:exclusive/></d:lockscope><d:locktype><d:write/></d:locktype><d:owner><d:href>{owner}</d:href></d:owner></d:lockinfo>"#
+        );
+        let request = self
+            .request("LOCK", url)
+            .header("Depth", "0")
+            .header("Timeout", LEASE_REQUEST)
+            .header(header::IF_MATCH, etag)
+            .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
+            .body(lock_info);
+        let start = Instant::now();
+        Ok((Self::send(request, "acquire exclusive WebDAV lock")?, start))
+    }
+
+    fn acquire<'a>(&'a self, url: Url, etag: &str, probe: bool) -> Result<Option<DavLease<'a>>> {
+        let (res, start) = self.request_lock(&url, etag)?;
+        match res.status() {
+            StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED if probe => {
+                return Ok(None);
+            }
+            StatusCode::OK => {}
+            StatusCode::PRECONDITION_FAILED if !probe => {
+                return Err(Interrupted(
+                    "object changed before its WebDAV lock could be acquired".into(),
+                )
+                .into());
+            }
+            status => return Err(Self::failure("acquire exclusive WebDAV lock", status)),
+        }
+        let token = res
+            .headers()
+            .get("Lock-Token")
+            .and_then(|token| token.to_str().ok())
+            .and_then(parse_token);
+        let lease = token.map(|token| DavLease {
+            dav: self,
+            url: url.clone(),
+            token,
+            expires: Cell::new(start + Duration::from_secs(90)),
+            released: Cell::new(false),
+        });
+        if probe {
+            // Some DAV servers advertise LOCK and return success without enforcing exclusion.
+            let (second, _) = self.request_lock(&url, "*")?;
+            match second.status() {
+                StatusCode::LOCKED => {}
+                StatusCode::OK => {
+                    if let Some(second_token) = second
+                        .headers()
+                        .get("Lock-Token")
+                        .and_then(|t| t.to_str().ok())
+                        .and_then(parse_token)
+                    {
+                        let _ = self.unlock(&url, &second_token);
+                    }
+                    return Ok(None);
+                }
+                status => return Err(Self::failure("check WebDAV lock exclusion", status)),
+            }
+        }
+        let lease = lease.context("WebDAV LOCK returned no valid token")?;
+        lease.update_expiry(res, start)?;
+        lease.check()?;
+        Ok(Some(lease))
+    }
+
+    fn unlock(&self, url: &Url, token: &str) -> Result<()> {
+        let res = Self::send(
+            self.request("UNLOCK", url)
+                .header("Lock-Token", format!("<{token}>")),
+            "release WebDAV lock",
+        )?;
+        match res.status() {
+            StatusCode::NO_CONTENT | StatusCode::OK => Ok(()),
+            status => Err(Self::failure("release WebDAV lock", status)),
+        }
+    }
+
+    fn list(&self, url: &Url, children: bool) -> Result<Option<Vec<Property>>> {
+        Self::retry_read(|| {
+            let response = Self::send(
+                self.request("PROPFIND", url)
+                    .header("Depth", if children { "1" } else { "0" })
+                    .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
+                    .body(PROPERTIES),
+                "list WebDAV collection",
+            )?;
+            match response.status() {
+                StatusCode::MULTI_STATUS => {
+                    let bytes = Self::response_bytes(response, XML_LIMIT)?;
+                    Ok(Some(parse_listing(url, &bytes, children)?))
+                }
+                StatusCode::NOT_FOUND => Ok(None),
+                status => Err(Self::failure("list WebDAV collection", status)),
+            }
+        })
+    }
+
+    fn locked_guard(&self) -> Result<Option<DavLease<'_>>> {
+        self.acquire(self.ensure_guard_resource()?, "*", true)
+    }
+
+    fn probe_delete_fence(&self, guard: &DavLease<'_>) -> Result<bool> {
+        // Test the server's DELETE preconditions against a disposable resource. The
+        // object token and ETag are valid, so only the invalid store token can reject it.
+        let prefix = ["objects".into(), "v1".into(), "tmp".into()];
+        self.mkcol(&prefix)?;
+        let url = url_path(
+            &self.base,
+            ["objects", "v1", "tmp", &Uuid::new_v4().to_string()],
+        );
+        guard.check()?;
+        let (guard_url, guard_token) = guard.condition().context("missing store lock token")?;
+        let response = Self::send(
+            self.request("PUT", &url)
+                .header(header::IF_NONE_MATCH, "*")
+                .header("If", format!("<{guard_url}> (<{guard_token}>)"))
+                .body("lode DAV fencing probe"),
+            "create disposable DAV fencing probe",
+        )?;
+        if response.status() != StatusCode::CREATED {
+            return Err(Self::failure(
+                "create disposable DAV fencing probe",
+                response.status(),
+            ));
+        }
+        let probe = self
+            .acquire(url.clone(), "*", false)?
+            .context("fencing probe object lock unavailable")?;
+        let properties = self
+            .list(&url, false)?
+            .context("fencing probe object disappeared")?;
+        let etag = properties[0]
+            .etag
+            .as_deref()
+            .context("fencing probe has no strong ETag")?;
+        guard.check()?;
+        probe.check()?;
+        let (_, token) = probe
+            .condition()
+            .context("missing fencing probe lock token")?;
+        let invalid = format!("opaquelocktoken:{}", Uuid::new_v4());
+        let delete = |store_token: &str| {
+            self.request("DELETE", &url)
+                .header(header::IF_MATCH, etag)
+                .header(
+                    "If",
+                    format!("<{guard_url}> (<{store_token}>) <{url}> (<{token}>)"),
+                )
+        };
+        let check = Self::send(delete(&invalid), "test WebDAV deletion fencing")?;
+        match check.status() {
+            StatusCode::OK | StatusCode::NO_CONTENT => {
+                probe.released.set(true);
+                return Ok(false);
+            }
+            StatusCode::PRECONDITION_FAILED | StatusCode::LOCKED => {}
+            status => return Err(Self::failure("test WebDAV deletion fencing", status)),
+        }
+        guard.check()?;
+        probe.check()?;
+        let cleanup = Self::send(delete(guard_token), "remove DAV fencing probe")?;
+        match cleanup.status() {
+            StatusCode::OK | StatusCode::NO_CONTENT => probe.released.set(true),
+            StatusCode::PRECONDITION_FAILED | StatusCode::LOCKED => {
+                return Err(Interrupted(
+                    "WebDAV rejected valid fencing probe conditions; reacquire the store lock"
+                        .into(),
+                )
+                .into());
+            }
+            status => return Err(Self::failure("remove DAV fencing probe", status)),
+        }
+        Ok(true)
+    }
+
+    fn stage_move(&self, url: &Url, bytes: &[u8], guard: Option<&dyn Lease>) -> Result<bool> {
+        let staging = url_path(
+            &self.base,
+            ["objects", "v1", "tmp", &Uuid::new_v4().to_string()],
+        );
+        let res = Self::send(
+            self.request("PUT", &staging)
+                .header(header::IF_NONE_MATCH, "*")
+                .body(bytes.to_owned()),
+            "upload staged object",
+        )?;
+        match res.status() {
+            StatusCode::CREATED | StatusCode::OK | StatusCode::NO_CONTENT => {}
+            status => return Err(Self::failure("upload staged object", status)),
+        }
+        let result = (|| {
+            let readback = self
+                .get_url(&staging, bytes.len())?
+                .context("staged object disappeared")?;
+            ensure!(
+                bytes == readback,
+                "staged object failed read-back verification"
+            );
+            let mut request = self
+                .request("MOVE", &staging)
+                .header("Destination", url.as_str())
+                .header("Overwrite", "F");
+            if let Some(guard) = guard {
+                guard.check()?;
+                if let Some((resource, token)) = guard.condition() {
+                    request = request.header("If", format!("<{resource}> (<{token}>)"));
+                }
+            }
+            match Self::send(request, "publish immutable object") {
+                Ok(response) => match response.status() {
+                    StatusCode::CREATED => Ok(true),
+                    StatusCode::PRECONDITION_FAILED => {
+                        if self
+                            .get_url(url, bytes.len().max(DESCRIPTOR_LIMIT).max(CHUNK_LIMIT + 1))?
+                            .is_some()
+                        {
+                            Ok(false)
+                        } else {
+                            Err(Self::failure("publish immutable object", response.status()))
+                        }
+                    }
+                    status => Err(Self::failure("publish immutable object", status)),
+                },
+                Err(err) if err.downcast_ref::<Interrupted>().is_some() => {
+                    match self.get_url(url, DESCRIPTOR_LIMIT.max(CHUNK_LIMIT + 1))? {
+                        Some(published) if published == bytes => Ok(true),
+                        Some(_) => Ok(false),
+                        None => Err(err),
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        })();
+        // A uniquely named staging file can be left behind by a crash, never by design reused.
+        // Leave it in place on an ambiguous failure in case MOVE is still being processed.
+        if matches!(result, Ok(false)) {
+            let _ = Self::send(self.request("DELETE", &staging), "clean up staged object");
+        }
+        result
+    }
+}
+
+impl DavLease<'_> {
+    fn update_expiry(&self, response: Response, started: Instant) -> Result<()> {
+        let response_token = response
+            .headers()
+            .get("Lock-Token")
+            .and_then(|t| t.to_str().ok())
+            .and_then(parse_token);
+        ensure!(
+            response_token
+                .as_ref()
+                .is_none_or(|token| token == &self.token),
+            "WebDAV returned a different lock token"
+        );
+        let bytes = Dav::response_bytes(response, 64 * 1024)?;
+        let xml = parse_xml(&bytes)?;
+        let duration = xml
+            .descendants()
+            .filter(|n| n.has_tag_name(("DAV:", "activelock")))
+            .find_map(|active| {
+                let token = child(child(active, "locktoken")?, "href")?.text()?.trim();
+                if token != self.token
+                    || child(child(active, "lockscope")?, "exclusive").is_none()
+                    || child(child(active, "locktype")?, "write").is_none()
+                {
+                    return None;
+                }
+                let timeout = child(active, "timeout")?.text()?.trim();
+                let (prefix, seconds) = timeout.split_once('-')?;
+                if !prefix.eq_ignore_ascii_case("second") {
+                    return None;
+                }
+                Some(Duration::from_secs(seconds.parse::<u64>().ok()?.min(90)))
+            })
+            .context(
+                "WebDAV did not grant a finite exclusive write lease with the requested token",
+            )?;
+        ensure!(
+            duration > LEASE_MARGIN,
+            "WebDAV lock timeout is too short for a bounded request"
+        );
+        self.expires.set(started + duration);
+        Ok(())
+    }
+}
+
+impl Lease for DavLease<'_> {
+    fn check(&self) -> Result<()> {
+        let now = Instant::now();
+        if self.released.get() || now >= self.expires.get() {
+            return Err(Interrupted(
+                "WebDAV lease expired; reacquire and rebuild the GC plan".into(),
+            )
+            .into());
+        }
+        if self.expires.get() - now <= LEASE_MARGIN + HTTP_TIMEOUT {
+            let req = self
+                .dav
+                .request("LOCK", &self.url)
+                .header("If", format!("(<{}>)", self.token))
+                .header("Timeout", LEASE_REQUEST);
+            let response = Dav::send(req, "refresh WebDAV lock")?;
+            match response.status().as_u16() {
+                200 => self.update_expiry(response, now)?,
+                404 | 412 | 423 => {
+                    return Err(Interrupted("WebDAV lease was lost during renewal".into()).into());
+                }
+                status => {
+                    return Err(Dav::failure(
+                        "refresh WebDAV lock",
+                        StatusCode::from_u16(status)?,
+                    ));
+                }
+            }
+            if self.expires.get().saturating_duration_since(Instant::now()) <= LEASE_MARGIN {
+                return Err(Interrupted(
+                    "WebDAV lease renewal did not leave enough time for the next request".into(),
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn condition(&self) -> Option<(&Url, &str)> {
+        Some((&self.url, &self.token))
+    }
+
+    fn release(&self) -> Result<()> {
+        if !self.released.replace(true) && Instant::now() < self.expires.get() {
+            self.dav.unlock(&self.url, &self.token)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DavLease<'_> {
+    fn drop(&mut self) {
+        if !self.released.replace(true) && Instant::now() < self.expires.get() {
+            let _ = self.dav.unlock(&self.url, &self.token);
+        }
+    }
+}
+
+impl Store for Dav {
+    fn get(&self, object: Object) -> Result<Option<Vec<u8>>> {
+        let url = url_path(&self.base, object.segments());
+        self.get_url(
+            &url,
+            match object.kind {
+                Kind::File => DESCRIPTOR_LIMIT,
+                Kind::Chunk => CHUNK_LIMIT + 1,
+            },
+        )
+    }
+
+    fn publish(&self, object: Object, bytes: &[u8], guard: Option<&dyn Lease>) -> Result<bool> {
+        let parts = object.segments();
+        self.mkcol(&parts[..4])?;
+        self.mkcol(&["objects".into(), "v1".into(), "tmp".into()])?;
+        self.stage_move(&url_path(&self.base, parts), bytes, guard)
+    }
+
+    fn lock(&self) -> Result<Option<Box<dyn Lease + '_>>> {
+        Ok(self
+            .locked_guard()?
+            .map(|lock| Box::new(lock) as Box<dyn Lease>))
+    }
+
+    fn lock_for_gc(&self) -> Result<Option<Box<dyn Lease + '_>>> {
+        let Some(guard) = self.locked_guard()? else {
+            return Ok(None);
+        };
+        if self.probe_delete_fence(&guard)? {
+            Ok(Some(Box::new(guard)))
+        } else {
+            guard.release()?;
+            Ok(None)
+        }
+    }
+
+    fn begin_publish(&self, guard: Option<&dyn Lease>) -> Result<()> {
+        // Persist the new stamp before using previously published objects for a new
+        // lockfile. A recovered sweep must account for such additions even when
+        // none of the referenced objects has a new modification time.
+        let marker = url_path(&self.base, ["objects", "v1", PUBLICATION_STAMP]);
+        let stamp = Uuid::new_v4();
+        let mut request = self.request("PUT", &marker).body(stamp.to_string());
+        if let Some(guard) = guard {
+            guard.check()?;
+            let (resource, token) = guard.condition().context("missing store lock token")?;
+            request = request.header("If", format!("<{resource}> (<{token}>)"));
+        }
+        let response = Self::send(request, "record publication stamp")?;
+        match response.status() {
+            StatusCode::CREATED | StatusCode::OK | StatusCode::NO_CONTENT => {}
+            status => return Err(Self::failure("record publication stamp", status)),
+        }
+        ensure!(
+            self.publication_stamp()? == Some(stamp),
+            "publication stamp changed during add"
+        );
+        Ok(())
+    }
+
+    fn publication_stamp(&self) -> Result<Option<Uuid>> {
+        let marker = url_path(&self.base, ["objects", "v1", PUBLICATION_STAMP]);
+        self.get_url(&marker, 36)?
+            .map(|data| {
+                let text = std::str::from_utf8(&data)?;
+                let stamp = Uuid::parse_str(text).context("invalid DAV publication stamp")?;
+                ensure!(stamp.to_string() == text, "invalid DAV publication stamp");
+                Ok(stamp)
+            })
+            .transpose()
+    }
+
+    fn inventory(&self, tick: &dyn Fn() -> Result<()>) -> Result<Vec<Listed>> {
+        let parts = self
+            .list(&self.base, true)?
+            .context("Nextcloud storage directory is missing")?;
+        let Some(objects) = collection(&parts, "objects")? else {
+            return Ok(Vec::new());
+        };
+        tick()?;
+        let versions = self
+            .list(&objects.url, true)?
+            .context("objects collection disappeared")?;
+        let Some(v1) = collection(&versions, "v1")? else {
+            return Ok(Vec::new());
+        };
+        tick()?;
+        let groups = self
+            .list(&v1.url, true)?
+            .context("v1 collection disappeared")?;
+        let mut inventory = Vec::new();
+        for kind in [Kind::File, Kind::Chunk] {
+            let Some(group) = collection(&groups, kind.directory())? else {
+                continue;
+            };
+            tick()?;
+            for shard in self
+                .list(&group.url, true)?
+                .context("object collection disappeared")?
+            {
+                if shard.name.len() != 2
+                    || !shard
+                        .name
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                {
+                    continue;
+                }
+                ensure!(
+                    shard.collection,
+                    "canonical object shard is not a collection"
+                );
+                tick()?;
+                for item in self
+                    .list(&shard.url, true)?
+                    .context("object shard disappeared")?
+                {
+                    if item.name.len() != 62 {
+                        continue;
+                    }
+                    let Ok(hash) = Hash::parse(&format!("{}{}", shard.name, item.name)) else {
+                        continue;
+                    };
+                    ensure!(!item.collection, "canonical object is a DAV collection");
+                    inventory.push(Listed {
+                        object: Object { kind, hash },
+                        size: item
+                            .size
+                            .context("canonical object is missing content length")?,
+                        modified: item
+                            .modified
+                            .context("canonical object is missing last-modified time")?,
+                        etag: Some(
+                            item.etag
+                                .context("canonical object is missing a strong ETag")?,
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(inventory)
+    }
+
+    fn delete(&self, item: &Listed, guard: Option<&dyn Lease>) -> Result<()> {
+        let url = url_path(&self.base, item.object.segments());
+        let listed_etag = item
+            .etag
+            .as_deref()
+            .context("missing ETag for DAV deletion")?;
+        let mut etag = listed_etag.to_string();
+        let mut condition = None;
+        let mut object_lease = None;
+        if let Some(guard) = guard {
+            guard.check()?;
+            let (guard_url, guard_token) = guard.condition().context("missing store lock token")?;
+            let lock = self
+                .acquire(url.clone(), listed_etag, false)?
+                .context("object lock unavailable")?;
+            // Nextcloud changes an object's ETag when it locks the object. The LOCK itself
+            // is conditional on the listed ETag. Read the new ETag while holding both locks.
+            let current = self
+                .list(&url, false)?
+                .context("locked object disappeared")?;
+            let current = current
+                .first()
+                .context("missing locked object properties")?;
+            ensure!(
+                !current.collection
+                    && current.size == Some(item.size)
+                    && current.modified == Some(item.modified),
+                "locked object changed since listing"
+            );
+            etag = current
+                .etag
+                .clone()
+                .context("locked object has no strong ETag")?;
+            guard.check()?;
+            lock.check()?;
+            let (_, token) = lock.condition().context("missing object lock token")?;
+            condition = Some(format!(
+                "<{guard_url}> (<{guard_token}>) <{url}> (<{token}>)"
+            ));
+            object_lease = Some(lock);
+        }
+        let mut request = self.request("DELETE", &url).header(header::IF_MATCH, etag);
+        if let Some(condition) = condition {
+            request = request.header("If", condition);
+        }
+        let res = Self::send(request, "delete unreferenced object")?;
+        match res.status() {
+            StatusCode::NO_CONTENT | StatusCode::OK => {
+                if let Some(lock) = object_lease {
+                    // The resource and its lock are removed by a successful DELETE.
+                    lock.released.set(true);
+                }
+                Ok(())
+            }
+            StatusCode::PRECONDITION_FAILED | StatusCode::LOCKED if guard.is_some() => {
+                Err(Interrupted("WebDAV rejected an expired lock or changed object; a fresh mark phase is required".into()).into())
+            }
+            status => Err(Self::failure("delete unreferenced object", status)),
+        }
+    }
+}
+
+fn parse_token(header: &str) -> Option<String> {
+    let token = header.strip_prefix('<')?.strip_suffix('>')?;
+    if token.len() > 512
+        || !token
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b":-._~".contains(&c))
+    {
+        return None;
+    }
+    Url::parse(token).ok()?;
+    Some(token.to_owned())
+}
+
+fn parse_xml(bytes: &[u8]) -> Result<Document<'_>> {
+    let opts = roxmltree::ParsingOptions {
+        allow_dtd: false,
+        nodes_limit: 1_500_000,
+    };
+    Ok(Document::parse_with_options(
+        std::str::from_utf8(bytes)?,
+        opts,
+    )?)
+}
+
+fn child<'a, 'input>(node: Node<'a, 'input>, tag: &str) -> Option<Node<'a, 'input>> {
+    node.children()
+        .find(|node| node.has_tag_name(("DAV:", tag)))
+}
+
+fn status_code(status: &str) -> Result<u16> {
+    let mut words = status.split_whitespace();
+    ensure!(
+        words
+            .next()
+            .is_some_and(|protocol| protocol.starts_with("HTTP/")),
+        "invalid DAV multistatus status line"
+    );
+    Ok(words
+        .next()
+        .context("missing DAV multistatus code")?
+        .parse()?)
+}
+
+fn href_segments(href: &Url) -> Result<Vec<String>> {
+    let path = href.path().trim_end_matches('/');
+    path.strip_prefix('/')
+        .context("invalid DAV href path")?
+        .split('/')
+        .map(|part| {
+            let part = percent_decode_str(part).decode_utf8()?.into_owned();
+            ensure!(
+                !part.is_empty()
+                    && !matches!(part.as_str(), "." | "..")
+                    && !part.contains(['/', '\\'])
+                    && !part.chars().any(char::is_control),
+                "invalid DAV href component"
+            );
+            Ok(part)
+        })
+        .collect()
+}
+
+fn strong_etag(value: &str) -> bool {
+    value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .is_some_and(|v| {
+            v.bytes()
+                .all(|c| (0x21..=0x7e).contains(&c) && !b"\",\\".contains(&c))
+        })
+}
+
+struct Property {
+    url: Url,
+    name: String,
+    collection: bool,
+    size: Option<u64>,
+    modified: Option<SystemTime>,
+    etag: Option<String>,
+}
+
+fn collection<'a>(entries: &'a [Property], name: &str) -> Result<Option<&'a Property>> {
+    let found = entries.iter().find(|p| p.name == name);
+    ensure!(
+        found.is_none_or(|p| p.collection),
+        "expected DAV collection {name}"
+    );
+    Ok(found)
+}
+
+fn parse_listing(url: &Url, bytes: &[u8], children: bool) -> Result<Vec<Property>> {
+    let xml = parse_xml(bytes)?;
+    let root = xml.root_element();
+    ensure!(
+        root.has_tag_name(("DAV:", "multistatus")),
+        "expected DAV multistatus"
+    );
+    let base = href_segments(url)?;
+    let mut seen = BTreeSet::new();
+    let mut found_self = false;
+    let mut entries = Vec::new();
+    for res in root.children().filter(Node::is_element) {
+        ensure!(
+            res.has_tag_name(("DAV:", "response")),
+            "unexpected element in DAV multistatus"
+        );
+        if let Some(status) = child(res, "status") {
+            ensure!(
+                status_code(status.text().context("missing response status")?)? == 200,
+                "DAV listing contains a failed resource"
+            );
+        }
+        let href = child(res, "href")
+            .and_then(|n| n.text())
+            .context("DAV response has no href")?
+            .trim();
+        ensure!(
+            href.starts_with('/') || href.starts_with("https://") || href.starts_with("http://"),
+            "DAV href must be an absolute path or URL"
+        );
+        let href = url.join(href)?;
+        ensure!(
+            href.origin() == url.origin()
+                && href.query().is_none()
+                && href.fragment().is_none()
+                && href.username().is_empty()
+                && href.password().is_none(),
+            "DAV multistatus href is outside the storage origin"
+        );
+        let path = href_segments(&href)?;
+        ensure!(
+            path.starts_with(&base)
+                && (path.len() == base.len() || (children && path.len() == base.len() + 1)),
+            "DAV response escaped requested listing depth"
+        );
+        ensure!(seen.insert(path.clone()), "duplicate href in DAV listing");
+        let mut types = None;
+        let mut size = None;
+        let mut modified = None;
+        let mut etag = None;
+        let mut props_seen = BTreeSet::new();
+        for propstat in res
+            .children()
+            .filter(|node| node.has_tag_name(("DAV:", "propstat")))
+        {
+            let status = child(propstat, "status")
+                .and_then(|n| n.text())
+                .context("missing DAV property status")?;
+            let status = status_code(status)?;
+            ensure!(
+                status == 200 || status == 404,
+                "DAV listing contains inaccessible properties (HTTP {status})"
+            );
+            if status == 404 {
+                continue;
+            }
+            let prop = child(propstat, "prop").context("missing DAV properties")?;
+            for property in prop.children().filter(Node::is_element) {
+                let tag = property.tag_name();
+                if tag.namespace() != Some("DAV:") {
+                    continue;
+                }
+                ensure!(
+                    props_seen.insert(tag.name()),
+                    "duplicate DAV listing property"
+                );
+                match tag.name() {
+                    "resourcetype" => types = Some(child(property, "collection").is_some()),
+                    "getcontentlength" => {
+                        size = property.text().and_then(|s| s.trim().parse::<u64>().ok())
+                    }
+                    "getlastmodified" => {
+                        modified = property
+                            .text()
+                            .and_then(|s| httpdate::parse_http_date(s.trim()).ok())
+                    }
+                    "getetag" => {
+                        etag = property
+                            .text()
+                            .map(str::trim)
+                            .filter(|s| strong_etag(s))
+                            .map(str::to_string)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let collection = types.context("DAV listing lacks a successful resourcetype property")?;
+        if path.len() == base.len() {
+            found_self = true;
+            if children {
+                ensure!(collection, "expected a DAV collection");
+                continue;
+            }
+        }
+        let name = path.last().context("empty DAV href")?.clone();
+        let resource_url = if children {
+            url_path(url, [&name])
+        } else {
+            url.clone()
+        };
+        entries.push(Property {
+            url: resource_url,
+            name,
+            collection,
+            size,
+            modified,
+            etag,
+        });
+    }
+    ensure!(
+        found_self,
+        "incomplete DAV listing: requested resource is missing"
+    );
+    Ok(entries)
+}

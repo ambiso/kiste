@@ -1,0 +1,10 @@
+[package]
+name = "serde_yaml"
+version = "0.9.34"
+edition = "2024"
+license = "EUPL-1.2"
+publish = false
+
+[dependencies]
+serde = "1"
+serde-saphyr = { version = "2", default-features = false, features = ["serialize"] }
