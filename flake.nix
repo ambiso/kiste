@@ -1,5 +1,5 @@
 {
-  description = "Lode content-addressed asset storage";
+  description = "Kiste content-addressed asset storage";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs = { nixpkgs, ... }:
@@ -16,7 +16,7 @@
           inherit pkgs;
           # Use the zstd sources bundled by the locked zstd-sys crate.
           defaultCrateOverrides = builtins.removeAttrs pkgs.defaultCrateOverrides [ "zstd-sys" ] // {
-            lode = _: {
+            kiste = _: {
               src = lib.fileset.toSource {
                 root = ./.;
                 fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./LICENSE ./patches ./src ./tests ];
@@ -27,15 +27,15 @@
     in {
       packages = eachSystem (system:
         let pkgs = pkgsFor system; in rec {
-          lode = crates.${system}.rootCrate.build.overrideAttrs (previous: {
+          kiste = crates.${system}.rootCrate.build.overrideAttrs (previous: {
             pname = manifest.name;
             name = "${manifest.name}-${manifest.version}";
             postInstall = (previous.postInstall or "") + ''
-              install -Dm644 LICENSE "$out/share/licenses/lode/EUPL-1.2"
+              install -Dm644 LICENSE "$out/share/licenses/kiste/EUPL-1.2"
             '';
             meta = previous.meta // { license = pkgs.lib.licenses.eupl12; };
           });
-          default = lode;
+          default = kiste;
         });
       devShells = eachSystem (system:
         let pkgs = pkgsFor system; in {
@@ -45,7 +45,7 @@
         });
       checks = eachSystem (system:
         let pkgs = pkgsFor system; in {
-          lode = (crates.${system}.rootCrate.build.override {
+          kiste = (crates.${system}.rootCrate.build.override {
             runTests = true;
             testInputs = [ pkgs.git pkgs.jujutsu ];
           }).test;

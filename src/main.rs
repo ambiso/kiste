@@ -78,7 +78,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Create lode.ncl and an empty lode.lock.
+    /// Create kiste.ncl and an empty kiste.lock.
     Init(Init),
     /// Open Nextcloud browser sign-in and save an app credential.
     Login,
@@ -96,7 +96,7 @@ enum Action {
         )]
         allow_stale: bool,
     },
-    /// Record existing Nextcloud files in lode.lock.
+    /// Record existing Nextcloud files in kiste.lock.
     Enroll {
         #[arg(
             value_name = "REMOTE_SUBDIR",
@@ -110,7 +110,7 @@ enum Action {
         )]
         into: Option<String>,
     },
-    /// Remove selected references from lode.lock and retain working files.
+    /// Remove selected references from kiste.lock and retain working files.
     Rm {
         #[arg(required = true)]
         paths: Vec<String>,
@@ -286,7 +286,7 @@ fn init(cwd: &Path, cli: &Cli, options: &Init) -> Result<()> {
         }
         if matches!(config.storage, Storage::Nextcloud { .. }) {
             println!("Create or share the configured Nextcloud folder before publishing assets.");
-            println!("Run lode enroll to record any files already in that folder.");
+            println!("Run kiste enroll to record any files already in that folder.");
         }
     }
     Ok(())
@@ -328,7 +328,7 @@ fn remote<'a>(
                             auth::login(server, cli.allow_local_http, &client)?
                         }
                         None => bail!(
-                            "no Nextcloud credential; run lode login interactively or use --credentials-stdin"
+                            "no Nextcloud credential; run kiste login interactively or use --credentials-stdin"
                         ),
                     }
                 };
@@ -452,7 +452,7 @@ fn run(cli: Cli) -> Result<()> {
 
 fn main() -> ExitCode {
     if let Err(err) = run(Cli::parse()) {
-        eprintln!("lode: {err:#}");
+        eprintln!("kiste: {err:#}");
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS

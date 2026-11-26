@@ -29,8 +29,8 @@ impl Project {
         project
     }
 
-    fn lode_at(&self, cwd: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_lode"))
+    fn kiste_at(&self, cwd: &Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_kiste"))
             .current_dir(cwd)
             .env("XDG_CACHE_HOME", self.state.join("cache"))
             .env("XDG_DATA_HOME", self.state.join("data"))
@@ -41,12 +41,12 @@ impl Project {
             .unwrap()
     }
 
-    fn lode(&self, args: &[&str]) -> Output {
-        self.lode_at(&self.root, args)
+    fn kiste(&self, args: &[&str]) -> Output {
+        self.kiste_at(&self.root, args)
     }
 
     fn ok(&self, args: &[&str]) -> Output {
-        success(self.lode(args))
+        success(self.kiste(args))
     }
 
     fn asset(&self, path: &str, bytes: &[u8]) {
@@ -56,11 +56,11 @@ impl Project {
     }
 
     fn lock(&self) -> Vec<u8> {
-        fs::read(self.root.join("lode.lock")).unwrap()
+        fs::read(self.root.join("kiste.lock")).unwrap()
     }
 
     fn checkout(&self, lock: &[u8]) {
-        fs::write(self.root.join("lode.lock"), lock).unwrap();
+        fs::write(self.root.join("kiste.lock"), lock).unwrap();
     }
 }
 
@@ -86,7 +86,7 @@ fn init_requires_a_backend_and_defaults_bare_nextcloud_hosts_to_https() {
     let project = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_lode"))
+        Command::new(env!("CARGO_BIN_EXE_kiste"))
             .current_dir(project.path())
             .env("XDG_CACHE_HOME", state.path().join("cache"))
             .env("XDG_DATA_HOME", state.path().join("data"))
@@ -112,8 +112,8 @@ fn init_requires_a_backend_and_defaults_bare_nextcloud_hosts_to_https() {
         ]),
         "requires HTTPS",
     );
-    assert!(!project.path().join("lode.ncl").exists());
-    assert!(!project.path().join("lode.lock").exists());
+    assert!(!project.path().join("kiste.ncl").exists());
+    assert!(!project.path().join("kiste.lock").exists());
 
     success(run(&[
         "init",
@@ -125,7 +125,7 @@ fn init_requires_a_backend_and_defaults_bare_nextcloud_hosts_to_https() {
         "--root",
         "models",
     ]));
-    let config = fs::read_to_string(project.path().join("lode.ncl")).unwrap();
+    let config = fs::read_to_string(project.path().join("kiste.ncl")).unwrap();
     assert!(config.contains("type = 'nextcloud"));
     assert!(config.contains("server = \"https://cloud.example.invalid:8443/cloud\""));
     assert!(config.contains("roots = [\"models\"]"));
@@ -138,7 +138,7 @@ fn revisions_dirty_files_deletions_and_offline_cache() {
     project.asset("empty", b"");
     project.ok(&["add", "assets"]);
     let old = project.lock();
-    let chunk_dir = project.store.join("objects/v1/chunks");
+    let chunk_dir = project.store.join("objects/kiste-v1/chunks");
     let shard = fs::read_dir(&chunk_dir)
         .unwrap()
         .next()
@@ -182,10 +182,10 @@ fn transitions_and_stale_add_are_safe() {
     assert_eq!(fs::read(p.root.join("assets/world")).unwrap(), b"old");
     fs::remove_file(p.root.join("assets/world")).unwrap();
     p.asset("world/new", b"new");
-    success(p.lode_at(&p.root.join("assets"), &["add", "world/new"]));
+    success(p.kiste_at(&p.root.join("assets"), &["add", "world/new"]));
     let new = p.lock();
     p.checkout(&old);
-    rejects(p.lode(&["add", "assets/world/new"]), "previous checkout");
+    rejects(p.kiste(&["add", "assets/world/new"]), "previous checkout");
     p.ok(&["sync", "--offline"]);
     assert_eq!(fs::read(p.root.join("assets/world")).unwrap(), b"old");
     assert_eq!(
@@ -195,23 +195,23 @@ fn transitions_and_stale_add_are_safe() {
 
     p.checkout(&new);
     p.asset("world", b"unsaved");
-    rejects(p.lode(&["sync", "--offline"]), "discard local changes");
+    rejects(p.kiste(&["sync", "--offline"]), "discard local changes");
     assert_eq!(fs::read(p.root.join("assets/world")).unwrap(), b"unsaved");
     p.asset("world", b"old");
     p.ok(&["sync", "--offline"]);
     assert_eq!(fs::read(p.root.join("assets/world/new")).unwrap(), b"new");
     fs::remove_file(p.root.join("assets/world/new")).unwrap();
-    rejects(p.lode(&["sync", "--offline"]), "deleted-locally");
+    rejects(p.kiste(&["sync", "--offline"]), "deleted-locally");
     p.ok(&["sync", "--offline", "--restore-missing"]);
     p.ok(&["gc", "--local", "--execute"]);
     fs::remove_file(p.root.join("assets/world/new")).unwrap();
     rejects(
-        p.lode(&["sync", "--restore-missing", "--offline"]),
+        p.kiste(&["sync", "--restore-missing", "--offline"]),
         "verified cache",
     );
     p.ok(&["sync", "--restore-missing"]);
     p.ok(&["verify"]);
-    rejects(p.lode(&["verify", "--clean"]), "assets/untracked");
+    rejects(p.kiste(&["verify", "--clean"]), "assets/untracked");
 }
 
 fn git(root: &Path, args: &[&str]) -> Output {
@@ -219,13 +219,13 @@ fn git(root: &Path, args: &[&str]) -> Output {
         .current_dir(root)
         .args([
             "-c",
-            "user.name=Lode Fixture",
+            "user.name=Kiste Fixture",
             "-c",
-            "user.email=lode@example.invalid",
+            "user.email=kiste@example.invalid",
             "-c",
             "commit.gpgsign=false",
             "-c",
-            "core.hooksPath=.git/lode-test-hooks",
+            "core.hooksPath=.git/kiste-test-hooks",
         ])
         .args(args)
         .output()
@@ -233,7 +233,7 @@ fn git(root: &Path, args: &[&str]) -> Output {
 }
 
 fn commit(p: &Project, message: &str) {
-    success(git(&p.root, &["add", "lode.ncl", "lode.lock"]));
+    success(git(&p.root, &["add", "kiste.ncl", "kiste.lock"]));
     success(git(&p.root, &["commit", "-qm", message]));
 }
 
@@ -251,9 +251,9 @@ fn gc_preserves_git_history_and_requires_explicit_scope() {
     p.asset("orphan", b"unpublished object");
     p.ok(&["add", "assets/orphan"]);
     p.ok(&["rm", "assets/orphan"]);
-    rejects(p.lode(&["gc", "--remote"]), "historical retention roots");
+    rejects(p.kiste(&["gc", "--remote"]), "historical retention roots");
     rejects(
-        p.lode(&["gc", "--remote", "--git-ref", "HEAD", "--execute"]),
+        p.kiste(&["gc", "--remote", "--git-ref", "HEAD", "--execute"]),
         "--maintenance",
     );
 
@@ -304,7 +304,7 @@ fn gc_preserves_git_history_and_requires_explicit_scope() {
 #[test]
 fn config_is_nickel_and_imports_are_rejected() {
     let p = Project::new();
-    let config = p.root.join("lode.ncl");
+    let config = p.root.join("kiste.ncl");
     let initial = fs::read_to_string(&config).unwrap();
     fs::write(
         &config,
@@ -320,39 +320,39 @@ fn config_is_nickel_and_imports_are_rejected() {
         format!("let unused = import \"forbidden.txt\" in {initial}"),
     )
     .unwrap();
-    rejects(p.lode(&["status"]), "Nickel imports are disabled");
+    rejects(p.kiste(&["status"]), "Nickel imports are disabled");
     fs::write(
         &config,
         format!(r#"let unused = "string %{{import "forbidden.txt" as 'Text}}" in {initial}"#),
     )
     .unwrap();
-    rejects(p.lode(&["status"]), "Nickel imports are disabled");
+    rejects(p.kiste(&["status"]), "Nickel imports are disabled");
     fs::write(&config, initial).unwrap();
 
     let hash = format!("sha256:{}", "0".repeat(64));
     p.checkout(
         format!(r#"{{"version":1,"tree":{{"assets":{{"é":"{hash}","é":"{hash}"}}}}}}"#).as_bytes(),
     );
-    rejects(p.lode(&["sync"]), "colliding name");
+    rejects(p.kiste(&["sync"]), "colliding name");
     p.checkout(
         format!(r#"{{"version":1,"tree":{{"assets":{{"x":"{hash}","x":"{hash}"}}}}}}"#).as_bytes(),
     );
-    rejects(p.lode(&["sync"]), "duplicate");
+    rejects(p.kiste(&["sync"]), "duplicate");
     p.checkout(
         format!(r#"{{"version":1,"tree":{{"assets":{{"CoM¹.log":"{hash}"}}}}}}"#).as_bytes(),
     );
-    rejects(p.lode(&["sync"]), "reserved Windows");
+    rejects(p.kiste(&["sync"]), "reserved Windows");
     p.checkout(b"<<<<<<< conflict");
-    rejects(p.lode(&["sync"]), "VCS conflict");
+    rejects(p.kiste(&["sync"]), "VCS conflict");
 }
 
 #[cfg(unix)]
 #[test]
 fn managed_symlinks_are_rejected() {
     let p = Project::new();
-    std::os::unix::fs::symlink(p.root.join("lode.lock"), p.root.join("assets/link")).unwrap();
-    rejects(p.lode(&["add", "assets/link"]), "symlink");
-    rejects(p.lode(&["sync"]), "symlink");
+    std::os::unix::fs::symlink(p.root.join("kiste.lock"), p.root.join("assets/link")).unwrap();
+    rejects(p.kiste(&["add", "assets/link"]), "symlink");
+    rejects(p.kiste(&["sync"]), "symlink");
 }
 
 #[test]
@@ -366,14 +366,14 @@ fn disjoint_lockfile_edits_merge_in_git_and_jujutsu() {
     p.ok(&["add", "assets"]);
     commit(&p, "Base");
     let base = String::from_utf8(success(git(&p.root, &["rev-parse", "HEAD"])).stdout).unwrap();
-    success(git(&p.root, &["switch", "-qc", "lode-left-fixture"]));
+    success(git(&p.root, &["switch", "-qc", "kiste-left-fixture"]));
     p.asset("left/example", b"new left");
     p.ok(&["add", "assets/left"]);
     commit(&p, "Change left");
     let left = String::from_utf8(success(git(&p.root, &["rev-parse", "HEAD"])).stdout).unwrap();
     success(git(
         &p.root,
-        &["switch", "-qc", "lode-right-fixture", base.trim()],
+        &["switch", "-qc", "kiste-right-fixture", base.trim()],
     ));
     p.asset("right/example", b"new right");
     p.ok(&["add", "assets/right"]);
@@ -381,7 +381,7 @@ fn disjoint_lockfile_edits_merge_in_git_and_jujutsu() {
     let right = String::from_utf8(success(git(&p.root, &["rev-parse", "HEAD"])).stdout).unwrap();
     success(git(
         &p.root,
-        &["merge", "--no-commit", "--no-ff", "lode-left-fixture"],
+        &["merge", "--no-commit", "--no-ff", "kiste-left-fixture"],
     ));
     let merged = p.lock();
     p.ok(&["verify", "--remote"]);
@@ -394,9 +394,9 @@ fn disjoint_lockfile_edits_merge_in_git_and_jujutsu() {
             .env("JJ_CONFIG", p.state.join("jj.toml"))
             .args([
                 "--config",
-                "user.name='Lode Fixture'",
+                "user.name='Kiste Fixture'",
                 "--config",
-                "user.email='lode@example.invalid'",
+                "user.email='kiste@example.invalid'",
             ])
             .args(args)
             .output()

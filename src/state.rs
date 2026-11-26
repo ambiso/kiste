@@ -44,7 +44,7 @@ pub enum Pending {
 
 impl State {
     pub fn open(project: &Path, store_id: &str, exclusive_cache: bool) -> Result<Self> {
-        let dirs = ProjectDirs::from("", "", "lode")
+        let dirs = ProjectDirs::from("", "", "kiste")
             .context("no per-user data or cache directory available")?;
         let workspace = Hash::bytes(project.as_os_str().as_encoded_bytes()).to_string();
         let storage = Hash::bytes(store_id.as_bytes()).to_string();
@@ -89,7 +89,7 @@ impl State {
                     crate::model::reserved_project_path(&path)?;
                     ensure!(
                         roots.iter().any(|root| beneath(&path, root)),
-                        "pending path is outside currently managed roots; restore lode.ncl to recover"
+                        "pending path is outside currently managed roots; restore kiste.ncl to recover"
                     );
                     let local = local_path(project, &path);
                     let current = if fsutil::check_path(&local)?.is_some_and(|m| m.is_file()) {

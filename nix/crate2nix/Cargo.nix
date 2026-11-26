@@ -39,7 +39,7 @@ rec {
   #
 
   rootCrate = rec {
-    packageId = "lode";
+    packageId = "kiste";
 
     # Use this attribute to refer to the derivation building your root crate package.
     # You can override the features with rootCrate.build.override { features = [ "default" "feature1" ... ]; }.
@@ -55,10 +55,10 @@ rec {
   # You can override the features with
   # workspaceMembers."${crateName}".build.override { features = [ "default" "feature1" ... ]; }.
   workspaceMembers = {
-    "lode" = rec {
-      packageId = "lode";
+    "kiste" = rec {
+      packageId = "kiste";
       build = internal.buildRustCrateWithFeatures {
-        packageId = "lode";
+        packageId = "kiste";
       };
 
       # Debug support which might change between releases.
@@ -4179,6 +4179,129 @@ rec {
         };
         resolvedDefaultFeatures = [ "apple-native" "async-io" "async-secret-service" "crypto-rust" "windows-native" ];
       };
+      "kiste" = rec {
+        crateName = "kiste";
+        version = "0.1.0";
+        edition = "2024";
+        crateBin = [
+          {
+            name = "kiste";
+            path = "src/main.rs";
+            requiredFeatures = [ ];
+          }
+        ];
+        src = lib.cleanSourceWith { filter = sourceFilter;  src = ../..; };
+        dependencies = [
+          {
+            name = "anyhow";
+            packageId = "anyhow";
+          }
+          {
+            name = "clap";
+            packageId = "clap";
+            features = [ "derive" ];
+          }
+          {
+            name = "directories";
+            packageId = "directories";
+          }
+          {
+            name = "fastcdc";
+            packageId = "fastcdc";
+          }
+          {
+            name = "fs2";
+            packageId = "fs2";
+          }
+          {
+            name = "hex";
+            packageId = "hex";
+          }
+          {
+            name = "httpdate";
+            packageId = "httpdate";
+          }
+          {
+            name = "keyring";
+            packageId = "keyring";
+            target = { target, features }: ("linux" == target."os" or null);
+            features = [ "async-secret-service" "async-io" "crypto-rust" ];
+          }
+          {
+            name = "keyring";
+            packageId = "keyring";
+            target = { target, features }: ("macos" == target."os" or null);
+            features = [ "apple-native" ];
+          }
+          {
+            name = "keyring";
+            packageId = "keyring";
+            target = { target, features }: (target."windows" or false);
+            features = [ "windows-native" ];
+          }
+          {
+            name = "nickel-lang-core";
+            packageId = "nickel-lang-core";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "open";
+            packageId = "open";
+          }
+          {
+            name = "percent-encoding";
+            packageId = "percent-encoding";
+          }
+          {
+            name = "reqwest";
+            packageId = "reqwest";
+            usesDefaultFeatures = false;
+            features = [ "blocking" "rustls-tls-native-roots" "system-proxy" "json" ];
+          }
+          {
+            name = "roxmltree";
+            packageId = "roxmltree";
+          }
+          {
+            name = "serde";
+            packageId = "serde";
+            features = [ "derive" ];
+          }
+          {
+            name = "serde_json";
+            packageId = "serde_json";
+          }
+          {
+            name = "sha2";
+            packageId = "sha2 0.11.2";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "tempfile";
+            packageId = "tempfile";
+          }
+          {
+            name = "unicode-normalization";
+            packageId = "unicode-normalization";
+          }
+          {
+            name = "url";
+            packageId = "url";
+            features = [ "serde" ];
+          }
+          {
+            name = "uuid";
+            packageId = "uuid";
+            features = [ "v4" ];
+          }
+          {
+            name = "zstd";
+            packageId = "zstd";
+            usesDefaultFeatures = false;
+          }
+        ];
+
+      };
       "lalrpop" = rec {
         crateName = "lalrpop";
         version = "0.23.2";
@@ -4418,129 +4541,6 @@ rec {
           "serde" = [ "dep:serde" ];
         };
         resolvedDefaultFeatures = [ "atomic_usize" "default" ];
-      };
-      "lode" = rec {
-        crateName = "lode";
-        version = "0.1.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "lode";
-            path = "src/main.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith { filter = sourceFilter;  src = ../..; };
-        dependencies = [
-          {
-            name = "anyhow";
-            packageId = "anyhow";
-          }
-          {
-            name = "clap";
-            packageId = "clap";
-            features = [ "derive" ];
-          }
-          {
-            name = "directories";
-            packageId = "directories";
-          }
-          {
-            name = "fastcdc";
-            packageId = "fastcdc";
-          }
-          {
-            name = "fs2";
-            packageId = "fs2";
-          }
-          {
-            name = "hex";
-            packageId = "hex";
-          }
-          {
-            name = "httpdate";
-            packageId = "httpdate";
-          }
-          {
-            name = "keyring";
-            packageId = "keyring";
-            target = { target, features }: ("linux" == target."os" or null);
-            features = [ "async-secret-service" "async-io" "crypto-rust" ];
-          }
-          {
-            name = "keyring";
-            packageId = "keyring";
-            target = { target, features }: ("macos" == target."os" or null);
-            features = [ "apple-native" ];
-          }
-          {
-            name = "keyring";
-            packageId = "keyring";
-            target = { target, features }: (target."windows" or false);
-            features = [ "windows-native" ];
-          }
-          {
-            name = "nickel-lang-core";
-            packageId = "nickel-lang-core";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "open";
-            packageId = "open";
-          }
-          {
-            name = "percent-encoding";
-            packageId = "percent-encoding";
-          }
-          {
-            name = "reqwest";
-            packageId = "reqwest";
-            usesDefaultFeatures = false;
-            features = [ "blocking" "rustls-tls-native-roots" "system-proxy" "json" ];
-          }
-          {
-            name = "roxmltree";
-            packageId = "roxmltree";
-          }
-          {
-            name = "serde";
-            packageId = "serde";
-            features = [ "derive" ];
-          }
-          {
-            name = "serde_json";
-            packageId = "serde_json";
-          }
-          {
-            name = "sha2";
-            packageId = "sha2 0.11.2";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "tempfile";
-            packageId = "tempfile";
-          }
-          {
-            name = "unicode-normalization";
-            packageId = "unicode-normalization";
-          }
-          {
-            name = "url";
-            packageId = "url";
-            features = [ "serde" ];
-          }
-          {
-            name = "uuid";
-            packageId = "uuid";
-            features = [ "v4" ];
-          }
-          {
-            name = "zstd";
-            packageId = "zstd";
-            usesDefaultFeatures = false;
-          }
-        ];
-
       };
       "log" = rec {
         crateName = "log";

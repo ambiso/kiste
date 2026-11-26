@@ -14,8 +14,8 @@ use std::{
 };
 
 const ROOT: &str = "/remote.php/dav/files/owner/Shared%20assets";
-const GUARD: &str = "lode-maintenance-lock";
-const STAMP: &str = "lode-publication-stamp";
+const GUARD: &str = "kiste-maintenance-lock";
+const STAMP: &str = "kiste-publication-stamp";
 const LAST_MODIFIED: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -225,7 +225,7 @@ impl ServerState {
             }
             "PUT" if target.ends_with(STAMP) => {
                 if matches!(self.locking, Locking::Real | Locking::Unfenced) {
-                    let guard = &self.nodes[&format!("{ROOT}/objects/v1/{GUARD}")];
+                    let guard = &self.nodes[&format!("{ROOT}/objects/kiste-v1/{GUARD}")];
                     assert!(get("if").contains(guard.token.as_ref().unwrap()));
                 }
                 self.insert(target, Some(request.body));
@@ -240,7 +240,7 @@ impl ServerState {
             "MOVE" => {
                 assert_eq!(get("overwrite"), "F");
                 if matches!(self.locking, Locking::Real | Locking::Unfenced) {
-                    let guard = &self.nodes[&format!("{ROOT}/objects/v1/{GUARD}")];
+                    let guard = &self.nodes[&format!("{ROOT}/objects/kiste-v1/{GUARD}")];
                     assert!(get("if").contains(guard.token.as_ref().unwrap()));
                 }
                 let destination = url::Url::parse(get("destination")).unwrap();
@@ -297,9 +297,9 @@ impl ServerState {
             "UNLOCK" => status(404),
             "DELETE" if exists => {
                 assert_eq!(get("if-match"), self.etag(target));
-                if target.contains("/objects/v1/tmp/") {
+                if target.contains("/objects/kiste-v1/tmp/") {
                     if self.locking == Locking::Real {
-                        let guard = &self.nodes[&format!("{ROOT}/objects/v1/{GUARD}")];
+                        let guard = &self.nodes[&format!("{ROOT}/objects/kiste-v1/{GUARD}")];
                         let candidate = &self.nodes[target];
                         assert!(get("if").contains(candidate.token.as_ref().unwrap()));
                         if !get("if").contains(guard.token.as_ref().unwrap()) {
@@ -310,7 +310,7 @@ impl ServerState {
                     return Some(status(204));
                 }
                 if self.locking == Locking::Real {
-                    let guard = &self.nodes[&format!("{ROOT}/objects/v1/{GUARD}")];
+                    let guard = &self.nodes[&format!("{ROOT}/objects/kiste-v1/{GUARD}")];
                     let candidate = &self.nodes[target];
                     assert!(get("if").contains(guard.token.as_ref().unwrap()));
                     assert!(get("if").contains(candidate.token.as_ref().unwrap()));
@@ -327,7 +327,7 @@ impl ServerState {
                             node.token = None;
                         }
                         let stamp = uuid::Uuid::new_v4().to_string().into_bytes();
-                        self.insert(&format!("{ROOT}/objects/v1/{STAMP}"), Some(stamp));
+                        self.insert(&format!("{ROOT}/objects/kiste-v1/{STAMP}"), Some(stamp));
                         return Some(status(412));
                     }
                     self.guarded_deletes += 1;
@@ -452,7 +452,7 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_lode"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kiste"));
         cmd.current_dir(&self.root)
             .env("XDG_CACHE_HOME", self.state.join("cache"))
             .env("XDG_DATA_HOME", self.state.join("data"))
@@ -462,7 +462,7 @@ impl Fixture {
         cmd
     }
 
-    fn lode(&self, args: &[&str]) -> Output {
+    fn kiste(&self, args: &[&str]) -> Output {
         let mut child = self
             .command()
             .arg("--credentials-stdin")
@@ -481,7 +481,7 @@ impl Fixture {
     }
 
     fn ok(&self, args: &[&str]) -> Output {
-        let output = self.lode(args);
+        let output = self.kiste(args);
         assert!(
             output.status.success(),
             "{}",
@@ -493,16 +493,20 @@ impl Fixture {
     fn add_and_remove_orphan(&self) {
         fs::write(self.root.join("assets/live"), b"shared and historical").unwrap();
         self.ok(&["add", "assets/live"]);
-        fs::copy(self.root.join("lode.ncl"), self.history.join("lode.ncl")).unwrap();
-        fs::copy(self.root.join("lode.lock"), self.history.join("lode.lock")).unwrap();
+        fs::copy(self.root.join("kiste.ncl"), self.history.join("kiste.ncl")).unwrap();
+        fs::copy(
+            self.root.join("kiste.lock"),
+            self.history.join("kiste.lock"),
+        )
+        .unwrap();
         fs::write(self.root.join("assets/orphan"), b"gone from history").unwrap();
         self.ok(&["add", "assets/orphan"]);
-        fs::copy(self.root.join("lode.lock"), self.history.join("both.lock")).unwrap();
+        fs::copy(self.root.join("kiste.lock"), self.history.join("both.lock")).unwrap();
         self.ok(&["rm", "assets/live", "assets/orphan"]);
     }
 
     fn gc(&self, extra: &[&str]) -> Output {
-        let lock = self.history.join(Path::new("lode.lock"));
+        let lock = self.history.join(Path::new("kiste.lock"));
         let mut args = vec![
             "gc",
             "--remote",
@@ -512,7 +516,7 @@ impl Fixture {
             "--maintenance",
         ];
         args.extend_from_slice(extra);
-        self.lode(&args)
+        self.kiste(&args)
     }
 }
 
@@ -520,15 +524,25 @@ impl Fixture {
 fn abandoned_delete_response_reacquires_locks_and_replans() {
     let fixture = Fixture::new(Locking::Real);
     fixture.add_and_remove_orphan();
-    fixture.server.state.lock().unwrap().drop_delete_response = true;
+    let other_namespace = format!("{ROOT}/objects/v1");
+    let other_object = format!("{other_namespace}/chunks/00/{}", "0".repeat(62));
+    {
+        let mut server = fixture.server.state.lock().unwrap();
+        server.insert(&other_namespace, None);
+        server.insert(&format!("{other_namespace}/chunks"), None);
+        server.insert(&format!("{other_namespace}/chunks/00"), None);
+        server.insert(&other_object, Some(b"another store's object".to_vec()));
+        server.drop_delete_response = true;
+    }
     let result = fixture.gc(&[]);
     let error = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.success(), "{error}");
     assert!(error.contains("fresh lock and mark phase"), "{error}");
     let state = fixture.server.state.lock().unwrap();
+    assert!(state.nodes.contains_key(&other_object));
     assert_eq!(state.successful_deletes.len(), 2);
-    assert!(state.successful_deletes[0].contains("/objects/v1/files/"));
-    assert!(state.successful_deletes[1].contains("/objects/v1/chunks/"));
+    assert!(state.successful_deletes[0].contains("/objects/kiste-v1/files/"));
+    assert!(state.successful_deletes[1].contains("/objects/kiste-v1/chunks/"));
     assert_eq!(state.guarded_deletes, 2);
     assert!(state.refresh_count > 0);
     assert!(state.nodes.values().all(|node| node.token.is_none()));
@@ -536,7 +550,7 @@ fn abandoned_delete_response_reacquires_locks_and_replans() {
         state
             .nodes
             .iter()
-            .filter(|(key, node)| key.contains("/objects/v1/files/") && node.data.is_some())
+            .filter(|(key, node)| key.contains("/objects/kiste-v1/files/") && node.data.is_some())
             .count(),
         1
     );
@@ -544,7 +558,7 @@ fn abandoned_delete_response_reacquires_locks_and_replans() {
         state
             .nodes
             .iter()
-            .filter(|(key, node)| key.contains("/objects/v1/chunks/") && node.data.is_some())
+            .filter(|(key, node)| key.contains("/objects/kiste-v1/chunks/") && node.data.is_some())
             .count(),
         1
     );
@@ -614,7 +628,7 @@ fn rejected_stale_delete_rechecks_roots_published_during_disconnection() {
     fixture.add_and_remove_orphan();
     let newly_retained = fs::read(fixture.history.join("both.lock")).unwrap();
     fixture.server.state.lock().unwrap().expired_request =
-        Some((fixture.history.join("lode.lock"), newly_retained));
+        Some((fixture.history.join("kiste.lock"), newly_retained));
     let result = fixture.gc(&[]);
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.success(), "{stderr}");
@@ -649,7 +663,7 @@ fn pinned_nextcloud_folder_rejects_other_mounts_and_retains_legacy_history() {
     fixture.add_and_remove_orphan();
     let discovered = fixture.ok(&["folder-id"]);
     let id = std::str::from_utf8(&discovered.stdout).unwrap().trim();
-    let config = fixture.root.join("lode.ncl");
+    let config = fixture.root.join("kiste.ncl");
     let legacy = fs::read_to_string(&config).unwrap();
     let pinned = legacy.replace(
         "    directory =",
@@ -664,7 +678,7 @@ fn pinned_nextcloud_folder_rejects_other_mounts_and_retains_legacy_history() {
         .lock()
         .unwrap()
         .insert("/remote.php/dav/files/owner/Other", None);
-    let wrong_mount = fixture.lode(&["--directory", "Other", "verify", "--remote"]);
+    let wrong_mount = fixture.kiste(&["--directory", "Other", "verify", "--remote"]);
     assert!(!wrong_mount.status.success());
     assert!(String::from_utf8_lossy(&wrong_mount.stderr).contains("does not match file_id"));
 
@@ -686,7 +700,7 @@ fn uses_and_removes_a_private_credential_file_without_a_vault() {
     use std::os::unix::fs::PermissionsExt;
 
     let fixture = Fixture::new(Locking::Real);
-    let directory = fixture.state.join("data/lode/credentials");
+    let directory = fixture.state.join("data/kiste/credentials");
     let server = format!("{}/", fixture.server.url);
     let path = directory.join(hex::encode(Sha256::digest(server.as_bytes())));
     fs::create_dir(&directory).unwrap();
@@ -739,7 +753,7 @@ fn enrolls_existing_nextcloud_files_and_syncs_from_published_objects() {
         server.insert(&format!("{ROOT}/empty.txt"), Some(Vec::new()));
     }
     fixture.ok(&["enroll"]);
-    let lock = fs::read(fixture.root.join("lode.lock")).unwrap();
+    let lock = fs::read(fixture.root.join("kiste.lock")).unwrap();
     assert!(
         !fixture
             .root
@@ -747,7 +761,7 @@ fn enrolls_existing_nextcloud_files_and_syncs_from_published_objects() {
             .exists()
     );
     fixture.ok(&["enroll"]);
-    assert_eq!(fs::read(fixture.root.join("lode.lock")).unwrap(), lock);
+    assert_eq!(fs::read(fixture.root.join("kiste.lock")).unwrap(), lock);
 
     fixture.ok(&["enroll", "Legacy Packs", "--into", "assets/copy"]);
     {
@@ -779,14 +793,14 @@ fn enrolls_existing_nextcloud_files_and_syncs_from_published_objects() {
 fn enrollment_refuses_changes_to_the_source_or_conflicts_with_the_lockfile() {
     let fixture = Fixture::new(Locking::Real);
     let file = format!("{ROOT}/map.zip");
-    let lockfile = fixture.root.join("lode.lock");
+    let lockfile = fixture.root.join("kiste.lock");
     let empty_lock = fs::read(&lockfile).unwrap();
     {
         let mut server = fixture.server.state.lock().unwrap();
         server.insert(&file, Some(b"original map".to_vec()));
         server.rewrite_after_get = Some((file.clone(), b"revised map".to_vec()));
     }
-    let output = fixture.lode(&["enroll"]);
+    let output = fixture.kiste(&["enroll"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("source directory changed"));
     assert_eq!(fs::read(&lockfile).unwrap(), empty_lock);
@@ -799,7 +813,7 @@ fn enrollment_refuses_changes_to_the_source_or_conflicts_with_the_lockfile() {
         .lock()
         .unwrap()
         .insert(&file, Some(b"different map".to_vec()));
-    let output = fixture.lode(&["enroll"]);
+    let output = fixture.kiste(&["enroll"]);
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("already recorded with different content")

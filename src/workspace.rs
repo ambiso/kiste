@@ -156,7 +156,7 @@ fn release_after_save(lease: Option<Box<dyn Lease + '_>>) {
         && let Err(err) = guard.release()
     {
         eprintln!(
-            "Saved lode.lock. WebDAV unlock could not be confirmed. The lease expires automatically. {err:#}"
+            "Saved kiste.lock. WebDAV unlock could not be confirmed. The lease expires automatically. {err:#}"
         );
     }
 }
@@ -282,7 +282,7 @@ impl Workspace {
             let desired = self.desired.get(path);
             ensure!(
                 allow_stale || baseline != Some(hash) || desired == Some(hash),
-                "{path:?} is unchanged from the previous checkout but differs from lode.lock; sync first or use --allow-stale"
+                "{path:?} is unchanged from the previous checkout but differs from kiste.lock; sync first or use --allow-stale"
             );
             next.insert(path.clone(), *hash);
         }
@@ -402,7 +402,7 @@ impl Workspace {
         }
         ensure!(
             remote.enrollment_files(directory, &tick)? == files,
-            "Nextcloud source directory changed during enrollment; rerun lode enroll"
+            "Nextcloud source directory changed during enrollment; rerun kiste enroll"
         );
         let encoded = lock_bytes(&next, &self.config.roots)?;
         tick()?;
@@ -410,7 +410,7 @@ impl Workspace {
         release_after_save(lease);
         if !quiet {
             println!(
-                "Recorded {} files in {LOCKFILE}. Run lode sync to materialize them.",
+                "Recorded {} files in {LOCKFILE}. Run kiste sync to materialize them.",
                 files.len()
             );
         }
@@ -530,7 +530,7 @@ impl Workspace {
         }
         ensure!(
             conflicts.is_empty(),
-            "sync would discard local changes. Use lode add to record edits, move conflicting files aside, or use --restore-missing for intentional restores.\n{}",
+            "sync would discard local changes. Use kiste add to record edits, move conflicting files aside, or use --restore-missing for intentional restores.\n{}",
             conflicts.join("\n")
         );
 

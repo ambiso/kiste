@@ -47,19 +47,19 @@ jobs:
         shell: bash
         run: |
           mkdir artifacts
-          cp target/release/lode LICENSE artifacts/
+          cp target/release/kiste LICENSE artifacts/
           cd artifacts
-          sha256sum lode > SHA256SUMS
+          sha256sum kiste > SHA256SUMS
       - name: Package Windows binary
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory artifacts
-          Copy-Item target/release/lode.exe, LICENSE artifacts/
-          $hash = (Get-FileHash artifacts/lode.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  lode.exe" | Set-Content -Encoding ascii artifacts/SHA256SUMS
+          Copy-Item target/release/kiste.exe, LICENSE artifacts/
+          $hash = (Get-FileHash artifacts/kiste.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  kiste.exe" | Set-Content -Encoding ascii artifacts/SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: lode-${{ matrix.os }}-x86_64
+          name: kiste-${{ matrix.os }}-x86_64
           path: artifacts/
           if-no-files-found: error

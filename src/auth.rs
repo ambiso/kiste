@@ -36,7 +36,7 @@ pub struct Credentials {
 
 pub fn client() -> Result<Client> {
     Ok(Client::builder()
-        .user_agent(concat!("lode/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("kiste/", env!("CARGO_PKG_VERSION")))
         .redirect(redirect::Policy::none())
         .connect_timeout(Duration::from_secs(8))
         .timeout(HTTP_TIMEOUT)
@@ -155,7 +155,7 @@ fn account(server: &Url) -> String {
 }
 
 fn entry(account: &str) -> keyring::Result<keyring::Entry> {
-    keyring::Entry::new("lode-nextcloud", account)
+    keyring::Entry::new("kiste-nextcloud", account)
 }
 
 #[cfg(unix)]
@@ -172,7 +172,7 @@ fn decode_stored(bytes: &[u8], server: &Url, allow_http: bool) -> Result<Credent
     creds.validate(server, allow_http)?;
     ensure!(
         creds.uid.is_some(),
-        "replace the incomplete saved credential with lode login"
+        "replace the incomplete saved credential with kiste login"
     );
     Ok(creds)
 }
@@ -190,7 +190,7 @@ pub fn stored(server: &Url, allow_http: bool) -> Result<Option<Credentials>> {
         #[cfg(unix)]
         Err(error) if vault_unavailable(&error) => Ok(None),
         Err(_) => {
-            bail!("cannot read the system credential vault; use lode login or --credentials-stdin")
+            bail!("cannot read the system credential vault; use kiste login or --credentials-stdin")
         }
     }
 }
@@ -250,7 +250,7 @@ pub fn trust(path: &Path, storage: &Storage, allow_prompt: bool, explicit: bool)
     if !explicit {
         ensure!(
             allow_prompt && io::stdin().is_terminal() && io::stderr().is_terminal(),
-            "Nextcloud storage has not been trusted; review lode.ncl and pass --trust-store"
+            "Nextcloud storage has not been trusted; review kiste.ncl and pass --trust-store"
         );
         let folder = match file_id {
             Some(id) => format!("with file ID {id}"),
@@ -303,7 +303,7 @@ pub fn login(server: &Url, allow_http: bool, client: &Client) -> Result<Credenti
             login.login
         );
     } else {
-        eprintln!("Approve Lode in your browser. Press Ctrl+C to cancel.");
+        eprintln!("Approve Kiste in your browser. Press Ctrl+C to cancel.");
     }
     let deadline = Instant::now() + Duration::from_secs(20 * 60);
     let mut interval = Duration::from_secs(1);
@@ -311,7 +311,7 @@ pub fn login(server: &Url, allow_http: bool, client: &Client) -> Result<Credenti
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(
             remaining > interval,
-            "Nextcloud login expired; run lode login again"
+            "Nextcloud login expired; run kiste login again"
         );
         thread::sleep(interval);
         let response = match client

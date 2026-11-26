@@ -1,4 +1,7 @@
-use super::{EnrollmentFile, Interrupted, Kind, Lease, Listed, Object, Store};
+use super::{
+    EnrollmentFile, Interrupted, Kind, Lease, Listed, OBJECTS_DIRECTORY, OBJECTS_NAMESPACE, Object,
+    Store,
+};
 use crate::{
     auth::{self, Credentials, HTTP_TIMEOUT},
     config::{url_path, valid_file_id},
@@ -34,9 +37,9 @@ const FILE_ID_PROPERTIES: &str = r#"<?xml version="1.0"?>
 <d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
   <d:prop><d:resourcetype/><oc:fileid/></d:prop>
 </d:propfind>"#;
-const GUARD_FILE: &str = "lode-maintenance-lock";
-const PUBLICATION_STAMP: &str = "lode-publication-stamp";
-const GUARD_CONTENT: &[u8] = b"lode store coordination v1\n";
+const GUARD_FILE: &str = "kiste-maintenance-lock";
+const PUBLICATION_STAMP: &str = "kiste-publication-stamp";
+const GUARD_CONTENT: &[u8] = b"kiste store coordination v1\n";
 
 pub struct Dav {
     client: Client,
@@ -287,8 +290,11 @@ impl Dav {
     }
 
     fn ensure_guard_resource(&self) -> Result<Url> {
-        let directory = ["objects".to_owned(), "v1".to_owned()];
-        let guard = url_path(&self.base, ["objects", "v1", GUARD_FILE]);
+        let directory = [OBJECTS_DIRECTORY.to_owned(), OBJECTS_NAMESPACE.to_owned()];
+        let guard = url_path(
+            &self.base,
+            [OBJECTS_DIRECTORY, OBJECTS_NAMESPACE, GUARD_FILE],
+        );
         if self.get_url(&guard, 256)?.is_none() {
             self.mkcol(&directory)?;
             let res = Self::send(
@@ -429,7 +435,7 @@ impl Dav {
         let parts = directory.split('/');
         ensure!(
             !parts.clone().next().is_some_and(is_object_directory),
-            "objects is reserved for the Lode store"
+            "objects is reserved for the Kiste store"
         );
         Ok(url_path(&self.base, parts))
     }
@@ -442,11 +448,20 @@ impl Dav {
     fn probe_delete_fence(&self, guard: &DavLease<'_>) -> Result<bool> {
         // Test the server's DELETE preconditions against a disposable resource. The
         // object token and ETag are valid, so only the invalid store token can reject it.
-        let prefix = ["objects".into(), "v1".into(), "tmp".into()];
+        let prefix = [
+            OBJECTS_DIRECTORY.into(),
+            OBJECTS_NAMESPACE.into(),
+            "tmp".into(),
+        ];
         self.mkcol(&prefix)?;
         let url = url_path(
             &self.base,
-            ["objects", "v1", "tmp", &Uuid::new_v4().to_string()],
+            [
+                OBJECTS_DIRECTORY,
+                OBJECTS_NAMESPACE,
+                "tmp",
+                &Uuid::new_v4().to_string(),
+            ],
         );
         guard.check()?;
         let (guard_url, guard_token) = guard.condition().context("missing store lock token")?;
@@ -454,7 +469,7 @@ impl Dav {
             self.request("PUT", &url)
                 .header(header::IF_NONE_MATCH, "*")
                 .header("If", format!("<{guard_url}> (<{guard_token}>)"))
-                .body("lode DAV fencing probe"),
+                .body("kiste DAV fencing probe"),
             "create disposable DAV fencing probe",
         )?;
         if response.status() != StatusCode::CREATED {
@@ -516,7 +531,12 @@ impl Dav {
     fn stage_move(&self, url: &Url, bytes: &[u8], guard: Option<&dyn Lease>) -> Result<bool> {
         let staging = url_path(
             &self.base,
-            ["objects", "v1", "tmp", &Uuid::new_v4().to_string()],
+            [
+                OBJECTS_DIRECTORY,
+                OBJECTS_NAMESPACE,
+                "tmp",
+                &Uuid::new_v4().to_string(),
+            ],
         );
         let res = Self::send(
             self.request("PUT", &staging)
@@ -698,7 +718,11 @@ impl Store for Dav {
     fn publish(&self, object: Object, bytes: &[u8], guard: Option<&dyn Lease>) -> Result<bool> {
         let parts = object.segments();
         self.mkcol(&parts[..4])?;
-        self.mkcol(&["objects".into(), "v1".into(), "tmp".into()])?;
+        self.mkcol(&[
+            OBJECTS_DIRECTORY.into(),
+            OBJECTS_NAMESPACE.into(),
+            "tmp".into(),
+        ])?;
         self.stage_move(&url_path(&self.base, parts), bytes, guard)
     }
 
@@ -724,7 +748,10 @@ impl Store for Dav {
         // Persist the new stamp before using previously published objects for a new
         // lockfile. A recovered sweep must account for such additions even when
         // none of the referenced objects has a new modification time.
-        let marker = url_path(&self.base, ["objects", "v1", PUBLICATION_STAMP]);
+        let marker = url_path(
+            &self.base,
+            [OBJECTS_DIRECTORY, OBJECTS_NAMESPACE, PUBLICATION_STAMP],
+        );
         let stamp = Uuid::new_v4();
         let mut request = self.request("PUT", &marker).body(stamp.to_string());
         if let Some(guard) = guard {
@@ -745,7 +772,10 @@ impl Store for Dav {
     }
 
     fn publication_stamp(&self) -> Result<Option<Uuid>> {
-        let marker = url_path(&self.base, ["objects", "v1", PUBLICATION_STAMP]);
+        let marker = url_path(
+            &self.base,
+            [OBJECTS_DIRECTORY, OBJECTS_NAMESPACE, PUBLICATION_STAMP],
+        );
         self.get_url(&marker, 36)?
             .map(|data| {
                 let text = std::str::from_utf8(&data)?;
@@ -822,7 +852,7 @@ impl Store for Dav {
         portable(path)?;
         ensure!(
             directory.is_some() || !path.split('/').next().is_some_and(is_object_directory),
-            "objects is reserved for the Lode store"
+            "objects is reserved for the Kiste store"
         );
         let url = url_path(&self.enrollment_base(directory)?, path.split('/'));
         let response = Self::retry_read(|| {
@@ -860,20 +890,20 @@ impl Store for Dav {
         let parts = self
             .list(&self.base, true)?
             .context("Nextcloud storage directory is missing")?;
-        let Some(objects) = collection(&parts, "objects")? else {
+        let Some(objects) = collection(&parts, OBJECTS_DIRECTORY)? else {
             return Ok(Vec::new());
         };
         tick()?;
         let versions = self
             .list(&objects.url, true)?
             .context("objects collection disappeared")?;
-        let Some(v1) = collection(&versions, "v1")? else {
+        let Some(namespace) = collection(&versions, OBJECTS_NAMESPACE)? else {
             return Ok(Vec::new());
         };
         tick()?;
         let groups = self
-            .list(&v1.url, true)?
-            .context("v1 collection disappeared")?;
+            .list(&namespace.url, true)?
+            .context("Kiste object namespace disappeared")?;
         let mut inventory = Vec::new();
         for kind in [Kind::File, Kind::Chunk] {
             let Some(group) = collection(&groups, kind.directory())? else {
@@ -990,7 +1020,7 @@ impl Store for Dav {
 }
 
 fn is_object_directory(name: &str) -> bool {
-    name.eq_ignore_ascii_case("objects")
+    name.eq_ignore_ascii_case(OBJECTS_DIRECTORY)
 }
 
 fn parse_token(header: &str) -> Option<String> {

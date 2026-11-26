@@ -1352,6 +1352,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiste"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "directories",
+ "fastcdc",
+ "fs2",
+ "hex",
+ "httpdate",
+ "keyring",
+ "nickel-lang-core",
+ "open",
+ "percent-encoding",
+ "reqwest",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "tempfile",
+ "unicode-normalization",
+ "url",
+ "uuid",
+ "zstd",
+]
+
+[[package]]
 name = "lalrpop"
 version = "0.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1425,33 +1452,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
  "scopeguard",
-]
-
-[[package]]
-name = "lode"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "directories",
- "fastcdc",
- "fs2",
- "hex",
- "httpdate",
- "keyring",
- "nickel-lang-core",
- "open",
- "percent-encoding",
- "reqwest",
- "roxmltree",
- "serde",
- "serde_json",
- "sha2 0.11.2",
- "tempfile",
- "unicode-normalization",
- "url",
- "uuid",
- "zstd",
 ]
 
 [[package]]

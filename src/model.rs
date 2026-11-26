@@ -10,8 +10,8 @@ use std::{
 };
 use unicode_normalization::UnicodeNormalization;
 
-pub const CONFIG: &str = "lode.ncl";
-pub const LOCKFILE: &str = "lode.lock";
+pub const CONFIG: &str = "kiste.ncl";
+pub const LOCKFILE: &str = "kiste.lock";
 pub const LOCK_LIMIT: usize = 32 * 1024 * 1024;
 pub const DESCRIPTOR_LIMIT: usize = 16 * 1024 * 1024;
 pub const CHUNK_LIMIT: usize = 16 * 1024 * 1024;
@@ -132,7 +132,7 @@ pub fn reserved_project_path(path: &str) -> Result<()> {
         ensure!(
             !matches!(
                 fold(part).as_str(),
-                ".GIT" | ".JJ" | "LODE.NCL" | "LODE.LOCK"
+                ".GIT" | ".JJ" | "KISTE.NCL" | "KISTE.LOCK"
             ),
             "reserved project path {path:?}"
         );
@@ -284,7 +284,7 @@ impl Tree {
 
 pub fn parse_lock(bytes: &[u8], roots: &[String]) -> Result<Files> {
     let lock: Lock = serde_json::from_slice(bytes)
-        .context("invalid lode.lock; resolve any VCS conflict before continuing")?;
+        .context("invalid kiste.lock; resolve any VCS conflict before continuing")?;
     ensure!(
         lock.version == 1,
         "unsupported lockfile version {}",

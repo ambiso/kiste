@@ -172,7 +172,7 @@ pub fn discover(cwd: &Path, project: Option<&Path>) -> Result<PathBuf> {
             return Ok(dir.to_owned());
         }
     }
-    bail!("no {CONFIG} found; run lode init --help or supply --project")
+    bail!("no {CONFIG} found; run kiste init --help or supply --project")
 }
 
 pub fn normalize_server(url: &mut Url, allow_http: bool) -> Result<()> {

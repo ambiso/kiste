@@ -1,4 +1,4 @@
-use super::{Kind, Lease, Listed, Object, Store};
+use super::{Kind, Lease, Listed, OBJECTS_DIRECTORY, OBJECTS_NAMESPACE, Object, Store};
 use crate::{
     fsutil,
     model::{CHUNK_LIMIT, DESCRIPTOR_LIMIT, Hash},
@@ -73,7 +73,7 @@ impl Store for Local {
     }
 
     fn lock(&self) -> Result<Option<Box<dyn Lease + '_>>> {
-        let path = self.root.join(".lode-store-lock");
+        let path = self.root.join(".kiste-store-lock");
         fsutil::check_path(&path)?;
         Ok(Some(Box::new(LocalLease {
             _file: fsutil::process_lock(&path, true)?,
@@ -83,7 +83,11 @@ impl Store for Local {
     fn inventory(&self, tick: &dyn Fn() -> Result<()>) -> Result<Vec<Listed>> {
         let mut entries = Vec::new();
         for kind in [Kind::File, Kind::Chunk] {
-            let dir = self.root.join("objects/v1").join(kind.directory());
+            let dir = self
+                .root
+                .join(OBJECTS_DIRECTORY)
+                .join(OBJECTS_NAMESPACE)
+                .join(kind.directory());
             if fsutil::check_path(&dir)?.is_none() {
                 continue;
             }

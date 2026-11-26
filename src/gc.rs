@@ -73,7 +73,7 @@ fn add_root(
             .config
             .storage
             .retains_history_from(&config.storage),
-        "retention root storage differs from lode.ncl"
+        "retention root storage differs from kiste.ncl"
     );
     roots
         .files
@@ -253,7 +253,7 @@ fn scan_git(
                     })?;
                 }
             }
-            _ => bail!("Git commit {revision} has an incomplete Lode config and lockfile pair"),
+            _ => bail!("Git commit {revision} has an incomplete Kiste config and lockfile pair"),
         }
     }
     Ok(())

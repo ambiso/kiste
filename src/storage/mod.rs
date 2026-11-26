@@ -6,6 +6,9 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 use std::{collections::BTreeMap, fmt, io::Read, time::SystemTime};
 
+const OBJECTS_DIRECTORY: &str = "objects";
+const OBJECTS_NAMESPACE: &str = "kiste-v1";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -32,8 +35,8 @@ impl Object {
     pub fn segments(self) -> [String; 5] {
         let hash = self.hash.to_string();
         [
-            "objects".into(),
-            "v1".into(),
+            OBJECTS_DIRECTORY.into(),
+            OBJECTS_NAMESPACE.into(),
             self.kind.directory().into(),
             hash[..2].into(),
             hash[2..].into(),

@@ -11,7 +11,7 @@ use std::{
 use super::LOGIN_LIMIT;
 
 fn directory() -> Result<PathBuf> {
-    Ok(ProjectDirs::from("", "", "lode")
+    Ok(ProjectDirs::from("", "", "kiste")
         .context("no per-user data directory for Nextcloud credentials")?
         .data_local_dir()
         .join("credentials"))
