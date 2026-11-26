@@ -1,17 +1,22 @@
+#![forbid(unsafe_code)]
+
 mod auth;
 mod config;
 mod content;
 mod fsutil;
 mod gc;
 mod model;
+mod project_fs;
 mod state;
 mod storage;
 mod workspace;
+mod worktrees;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use config::{Config, Storage, nickel_string};
 use model::{CONFIG, Files, LOCKFILE, lock_bytes};
+use project_fs::ProjectDir;
 use std::{
     cell::OnceCell,
     env,
@@ -119,6 +124,11 @@ enum Action {
     Sync {
         #[arg(long, help = "Restore locked files that were deleted locally")]
         restore_missing: bool,
+    },
+    /// Give selected assets independent writable copies.
+    Unprotect {
+        #[arg(required = true)]
+        paths: Vec<String>,
     },
     /// Show workspace differences and untracked files.
     Status {
@@ -265,18 +275,14 @@ fn init(cwd: &Path, cli: &Cli, options: &Init) -> Result<()> {
     let config = Config::parse(source.as_bytes(), cli.allow_local_http)?;
     let identity = config.storage.identity();
     let _state = state::State::open(&root, &format!("{identity}\0{identity}"), false)?;
-    let lock = root.join(LOCKFILE);
-    let config_path = root.join(CONFIG);
+    let files = ProjectDir::open(&root)?;
     ensure!(
-        fsutil::check_path(&config_path)?.is_none() && fsutil::check_path(&lock)?.is_none(),
+        files.metadata(CONFIG)?.is_none() && files.metadata(LOCKFILE)?.is_none(),
         "{CONFIG} or {LOCKFILE} already exists"
     );
-    fsutil::atomic_write(
-        &lock,
-        lock_bytes(&Files::new(), &config.roots)?.as_slice(),
-        false,
-    )?;
-    fsutil::atomic_write(&config_path, source.as_bytes(), false)
+    files.write(LOCKFILE, &lock_bytes(&Files::new(), &config.roots)?, false)?;
+    files
+        .write(CONFIG, source.as_bytes(), false)
         .with_context(|| format!("write {CONFIG}; an empty {LOCKFILE} was created"))?;
     if !cli.quiet {
         println!("Initialized {CONFIG} and {LOCKFILE} in {}", root.display());
@@ -423,6 +429,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Action::Rm { paths } => workspace.remove(paths, &cwd),
         Action::Sync { restore_missing } => workspace.sync(&remote, *restore_missing, cli.quiet),
+        Action::Unprotect { paths } => workspace.unprotect(paths, &cwd, cli.quiet),
         Action::Status { json } => workspace.status(*json, cli.quiet),
         Action::Verify { remote: true, .. } => workspace.verify(Some(remote()?), false, cli.quiet),
         Action::Verify { clean, .. } => workspace.verify(None, *clean, cli.quiet),

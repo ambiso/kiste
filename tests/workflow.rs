@@ -237,6 +237,144 @@ fn commit(p: &Project, message: &str) {
     success(git(&p.root, &["commit", "-qm", message]));
 }
 
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn linked_worktrees_keep_independent_assets() {
+    let project = Project::new();
+    let bytes = vec![b'a'; 128 * 1024];
+    project.asset("map.bin", &bytes);
+    project.ok(&["add", "assets"]);
+    success(git(&project.root, &["init", "-q"]));
+    commit(&project, "Record assets");
+
+    let linked = project._temp.path().join("linked worktree");
+    success(git(
+        &project.root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().unwrap(),
+            "HEAD",
+        ],
+    ));
+    let source = project.root.join("assets/map.bin");
+    let destination = linked.join("assets/map.bin");
+    let probe = tempfile::tempfile_in(project._temp.path()).unwrap();
+    let supports_reflinks =
+        reflink_copy::reflink_file(&fs::File::open(&source).unwrap(), &probe).is_ok();
+    if supports_reflinks {
+        project.ok(&["gc", "--local", "--execute"]);
+    }
+    // With reflinks, the sibling file is the only local copy of the locked bytes.
+    // Without reflinks, the two worktrees can use the same object cache.
+    success(project.kiste_at(&linked, &["sync", "--offline"]));
+    assert_eq!(fs::read(&destination).unwrap(), bytes);
+
+    fs::write(&source, vec![b'b'; bytes.len()]).unwrap();
+    assert_eq!(fs::read(&destination).unwrap(), bytes);
+    project.ok(&["gc", "--local", "--execute"]);
+    fs::remove_file(&destination).unwrap();
+    project.ok(&["gc", "--local", "--execute"]);
+    rejects(
+        project.kiste_at(&linked, &["sync", "--offline", "--restore-missing"]),
+        "required content is unavailable",
+    );
+    assert!(!destination.exists());
+}
+
+#[test]
+fn unprotect_detaches_a_managed_file_and_preserves_unrecorded_bytes() {
+    let project = Project::new();
+    project.asset("terrain/map.bin", b"initial bytes");
+    project.ok(&["add", "assets"]);
+    let lock = project.lock();
+    let asset = project.root.join("assets/terrain/map.bin");
+    let other = project._temp.path().join("separate link");
+    fs::write(&asset, b"unrecorded edit").unwrap();
+    fs::hard_link(&asset, &other).unwrap();
+    project.ok(&["unprotect", "assets/terrain", "--offline"]);
+    assert_eq!(fs::read(&asset).unwrap(), b"unrecorded edit");
+    assert_eq!(project.lock(), lock);
+    fs::write(&asset, b"worktree-only edit").unwrap();
+    assert_eq!(fs::read(&other).unwrap(), b"unrecorded edit");
+    let status = project.ok(&["status", "--json"]);
+    assert!(
+        String::from_utf8(status.stdout)
+            .unwrap()
+            .contains("modified")
+    );
+    rejects(
+        project.kiste(&["unprotect", "assets/../../separate link"]),
+        "parent traversal",
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn ntfs_worktrees_share_protected_files_and_can_unprotect_update_and_prune() {
+    use winx::winapi_util::file;
+
+    let project = Project::new();
+    let bytes = vec![b'a'; 128 * 1024];
+    project.asset("map.bin", &bytes);
+    project.ok(&["add", "assets"]);
+    success(git(&project.root, &["init", "-q"]));
+    commit(&project, "Record assets");
+    let probe = tempfile::tempfile_in(project._temp.path()).unwrap();
+    let source = project.root.join("assets/map.bin");
+    if reflink_copy::reflink_file(&fs::File::open(&source).unwrap(), &probe).is_ok() {
+        return;
+    }
+
+    let linked = project._temp.path().join("linked worktree");
+    let second = project._temp.path().join("second worktree");
+    for checkout in [&linked, &second] {
+        success(git(
+            &project.root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                checkout.to_str().unwrap(),
+                "HEAD",
+            ],
+        ));
+        success(project.kiste_at(checkout, &["sync", "--offline"]));
+        project.ok(&["gc", "--local", "--execute"]);
+    }
+    let asset = linked.join("assets/map.bin");
+    let other = second.join("assets/map.bin");
+    let info = |path: &Path| file::information(fs::File::open(path).unwrap()).unwrap();
+    assert_eq!(info(&asset).file_index(), info(&other).file_index());
+    assert_eq!(info(&asset).number_of_links(), 3);
+    assert_eq!(
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&asset)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
+    success(project.kiste_at(&linked, &["unprotect", "assets/map.bin", "--offline"]));
+    success(project.kiste_at(&linked, &["sync", "--offline"]));
+    assert_ne!(info(&asset).file_index(), info(&other).file_index());
+    fs::write(&asset, b"local edit").unwrap();
+    assert_eq!(fs::read(&other).unwrap(), bytes);
+
+    project.asset("map.bin", b"updated asset");
+    project.ok(&["add", "assets"]);
+    fs::write(second.join("kiste.lock"), project.lock()).unwrap();
+    success(project.kiste_at(&second, &["sync", "--offline"]));
+    assert_eq!(fs::read(&other).unwrap(), b"updated asset");
+    let pool = project.root.join(".git/kiste-shared-files");
+    assert_eq!(fs::read_dir(&pool).unwrap().count(), 2);
+    project.ok(&["gc", "--local", "--execute"]);
+    assert_eq!(fs::read_dir(&pool).unwrap().count(), 1);
+    assert_eq!(fs::read(&other).unwrap(), b"updated asset");
+}
+
 #[test]
 fn gc_preserves_git_history_and_requires_explicit_scope() {
     let p = Project::new();
@@ -353,6 +491,14 @@ fn managed_symlinks_are_rejected() {
     std::os::unix::fs::symlink(p.root.join("kiste.lock"), p.root.join("assets/link")).unwrap();
     rejects(p.kiste(&["add", "assets/link"]), "symlink");
     rejects(p.kiste(&["sync"]), "symlink");
+    fs::remove_file(p.root.join("assets/link")).unwrap();
+    let outside = p.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("map"), b"outside assets").unwrap();
+    std::os::unix::fs::symlink(&outside, p.root.join("assets/escape")).unwrap();
+    rejects(p.kiste(&["unprotect", "assets/escape/map"]), "symlink");
+    rejects(p.kiste(&["sync"]), "symlink");
+    assert_eq!(fs::read(outside.join("map")).unwrap(), b"outside assets");
 }
 
 #[test]

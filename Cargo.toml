@@ -9,6 +9,8 @@ description = "Content-addressed assets for version-controlled projects"
 
 [dependencies]
 anyhow = "1"
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
 clap = { version = "4.5", features = ["derive"] }
 directories = "6"
 fastcdc = "=4.0.1"
@@ -20,6 +22,7 @@ open = "5"
 nickel-lang-core = { version = "=0.19.0", git = "https://github.com/nickel-lang/nickel", rev = "2156fc45d6ffd79aad0f9c199713a59b82d43306", default-features = false }
 percent-encoding = "2"
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls-native-roots", "system-proxy", "json"] }
+reflink-copy = "0.1.33"
 roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -32,9 +35,12 @@ zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3.6.3", features = ["async-secret-service", "async-io", "crypto-rust"] }
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6.3", features = ["windows-native"] }
+windows-permissions = "0.2.4"
+winx = "0.36.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6.3", features = ["apple-native"] }

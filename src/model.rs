@@ -1,4 +1,3 @@
-use crate::fsutil;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest as _, Sha256};
@@ -6,7 +5,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     io::{Read, Write},
-    path::{Path, PathBuf},
 };
 use unicode_normalization::UnicodeNormalization;
 
@@ -143,10 +141,6 @@ pub fn reserved_project_path(path: &str) -> Result<()> {
 pub fn beneath(path: &str, dir: &str) -> bool {
     path.strip_prefix(dir)
         .is_some_and(|suffix| suffix.starts_with('/'))
-}
-
-pub fn local_path(project: &Path, path: &str) -> PathBuf {
-    project.join(path)
 }
 
 pub type Files = BTreeMap<String, Hash>;
@@ -372,8 +366,4 @@ impl Descriptor {
         );
         Ok(())
     }
-}
-
-pub fn file_hash(path: &Path) -> Result<Hash> {
-    Hash::reader(fsutil::open(path)?).with_context(|| format!("hash {}", path.display()))
 }

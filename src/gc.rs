@@ -494,6 +494,8 @@ fn show(plan: &Plan, path: &Path, options: &Options<'_>) -> Result<()> {
 }
 
 pub fn local(workspace: &Workspace, execute: bool, quiet: bool) -> Result<()> {
+    #[cfg(windows)]
+    crate::worktrees::prune(&workspace.root, execute, quiet)?;
     let cache = &workspace.state.cache.objects;
     if fsutil::check_path(cache)?.is_none() {
         if !quiet {

@@ -214,16 +214,13 @@ impl Content<'_, '_> {
     }
 }
 
-pub fn snapshot(path: &Path, workdir: &Path) -> Result<(Hash, tempfile::NamedTempFile)> {
-    let source = fsutil::open(path)?;
+pub fn snapshot(source: File, workdir: &Path) -> Result<(Hash, tempfile::NamedTempFile)> {
     let before = source.metadata()?;
-    let staged = snapshot_stream(&source, before.len(), workdir, &|| Ok(()))
-        .with_context(|| format!("stage {}", path.display()))?;
+    let staged = snapshot_stream(&source, before.len(), workdir, &|| Ok(()))?;
     let after = source.metadata()?;
     ensure!(
         before.len() == after.len() && before.modified()? == after.modified()?,
-        "{} changed while being read",
-        path.display()
+        "file changed while being read"
     );
     Ok(staged)
 }

@@ -29,10 +29,13 @@ Run commands from the project root or a subdirectory. Kiste searches upward for 
 - `kiste add PATH...` explicitly records those files or directories. A directory selection leaves any missing lockfile entries in place.
 - `kiste rm PATH...` removes references and retains working files. Historical objects remain available.
 - `kiste sync --offline` uses the verified local cache. Use `--restore-missing` to restore locked files you deleted locally.
+- `kiste unprotect assets/path` makes a file or directory of assets independently writable before editing. It works offline and preserves local edits.
 - `kiste verify` checks working files and available cached objects for the current lockfile. Use `--clean` to check for untracked files, or `--remote` to verify entire files from the store.
 - `kiste gc --local` previews pruning this store’s cache. Use `--execute` to prune it. Future materialization may need the remote store.
 
 Sync preflights conflicts and stages verified replacement bytes. It removes only unchanged, previously materialized files and removes empty directories when needed for a file/directory transition. Close editors and the game during revision switches. Kiste’s workspace lock coordinates Kiste processes. Other programs can still change files in the interval between a check and a filesystem operation.
+
+Git worktrees configured for the same store share the per-user object cache. During sync, Kiste tries to clone a file from the same relative path in a sibling worktree and verifies the clone against `kiste.lock`. On volumes with copy-on-write cloning, those files share disk blocks until edited. On Windows, same-volume worktrees can also share newly materialized assets as write-protected hard links. Use `kiste unprotect` before editing those files. [Windows worktree behavior](docs/windows.md)
 
 See [Nextcloud setup and remote GC](docs/nextcloud.md), [configuration and object formats](docs/format-v1.md), and [Windows distribution and launcher integration](docs/windows.md).
 

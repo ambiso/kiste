@@ -1,19 +1,19 @@
 use crate::{
     config::{CONFIG_LIMIT, Config, Storage},
     content::{Content, snapshot, snapshot_stream, upload, verify_remote},
-    fsutil,
     model::{
-        CONFIG, Files, Hash, LOCK_LIMIT, LOCKFILE, beneath, component, file_hash, fold, local_path,
-        lock_bytes, parse_lock, portable, reserved_project_path,
+        CONFIG, Files, Hash, LOCK_LIMIT, LOCKFILE, beneath, component, fold, lock_bytes,
+        parse_lock, portable, reserved_project_path,
     },
+    project_fs::{self, ProjectDir},
     state::{Baseline, Pending, State},
     storage::{Kind, Lease, Object, Store},
+    worktrees::{self, Worktrees},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::{Component, Path, PathBuf},
 };
 
@@ -25,6 +25,7 @@ pub struct Workspace {
     pub lock_raw: Vec<u8>,
     pub desired: Files,
     pub state: State,
+    files: ProjectDir,
     baseline: Baseline,
 }
 
@@ -78,17 +79,20 @@ impl LocalTree {
         Ok(())
     }
 
-    fn visit(&mut self, project: &Path, path: &str, is_root: bool) -> Result<()> {
+    fn visit(&mut self, project: &ProjectDir, path: &str, is_root: bool) -> Result<()> {
         portable(path)?;
         reserved_project_path(path)?;
-        let full_path = local_path(project, path);
-        let Some(meta) = fsutil::check_path(&full_path)? else {
+        let Some(meta) = project.metadata(path)? else {
             return Ok(());
         };
         self.record_name(path)?;
         if meta.is_dir() {
             self.dirs.insert(path.to_owned());
-            for entry in fs::read_dir(&full_path)
+            let dir = project
+                .directory(path, false)?
+                .context("managed directory disappeared")?;
+            for entry in dir
+                .entries()
                 .with_context(|| format!("read managed directory {path:?}"))?
             {
                 let entry = entry?;
@@ -102,12 +106,13 @@ impl LocalTree {
                 !is_root && meta.is_file(),
                 "expected a regular managed file below a directory root at {path:?}"
             );
-            self.files.insert(path.to_owned(), file_hash(&full_path)?);
+            self.files
+                .insert(path.to_owned(), Hash::reader(project.open_file(path)?)?);
         }
         Ok(())
     }
 
-    fn load(project: &Path, config: &Config) -> Result<Self> {
+    fn load(project: &ProjectDir, config: &Config) -> Result<Self> {
         let mut tree = Self::default();
         for root in &config.roots {
             check_spelling(project, root)?;
@@ -117,38 +122,28 @@ impl LocalTree {
     }
 }
 
-fn check_spelling(project: &Path, path: &str) -> Result<()> {
-    let mut directory = project.to_owned();
+fn check_spelling(project: &ProjectDir, path: &str) -> Result<()> {
+    let mut directory = String::new();
     for name in path.split('/') {
-        let Some(meta) = fsutil::check_path(&directory)? else {
+        let Some(dir) = project.directory(&directory, false)? else {
             return Ok(());
         };
-        if !meta.is_dir() {
-            return Ok(());
-        }
         let normalized = fold(name);
-        for sibling in fs::read_dir(&directory)? {
+        for sibling in dir.entries()? {
             let sibling = sibling?.file_name();
             if let Some(value) = sibling.to_str() {
                 ensure!(
                     value == name || fold(value) != normalized,
-                    "path component {name:?} collides with existing spelling {value:?} in {}",
-                    directory.display()
+                    "path component {name:?} collides with existing spelling {value:?}"
                 );
             }
         }
-        directory.push(name);
+        if !directory.is_empty() {
+            directory.push('/');
+        }
+        directory.push_str(name);
     }
     Ok(())
-}
-
-fn current(project: &Path, path: &str) -> Result<Option<Hash>> {
-    let path = local_path(project, path);
-    if fsutil::check_path(&path)?.is_some_and(|meta| meta.is_file()) {
-        Ok(Some(file_hash(&path)?))
-    } else {
-        Ok(None)
-    }
 }
 
 fn release_after_save(lease: Option<Box<dyn Lease + '_>>) {
@@ -168,7 +163,8 @@ impl Workspace {
         directory: Option<&str>,
         exclusive_cache: bool,
     ) -> Result<Self> {
-        let config_raw = fsutil::read(&root.join(CONFIG), CONFIG_LIMIT)?;
+        let files = ProjectDir::open(&root)?;
+        let config_raw = files.read(CONFIG, CONFIG_LIMIT)?;
         let config = Config::parse(&config_raw, allow_http)?;
         let mut effective = config.storage.clone();
         if let Some(directory) = directory {
@@ -179,9 +175,9 @@ impl Workspace {
             &format!("{}\0{}", config.storage.identity(), effective.identity()),
             exclusive_cache,
         )?;
-        let lock_raw = fsutil::read(&root.join(LOCKFILE), LOCK_LIMIT)?;
+        let lock_raw = files.read(LOCKFILE, LOCK_LIMIT)?;
         let desired = parse_lock(&lock_raw, &config.roots)?;
-        let baseline = state.baseline(&root, &lock_raw, &config.roots)?;
+        let baseline = state.baseline(&files, &lock_raw, &config.roots)?;
         let workspace = Self {
             root,
             config,
@@ -190,6 +186,7 @@ impl Workspace {
             lock_raw,
             desired,
             state,
+            files,
             baseline,
         };
         workspace.check_revision()?;
@@ -198,8 +195,8 @@ impl Workspace {
 
     pub fn check_revision(&self) -> Result<()> {
         ensure!(
-            fsutil::read(&self.root.join(CONFIG), CONFIG_LIMIT)? == self.config_raw
-                && fsutil::read(&self.root.join(LOCKFILE), LOCK_LIMIT)? == self.lock_raw,
+            self.files.read(CONFIG, CONFIG_LIMIT)? == self.config_raw
+                && self.files.read(LOCKFILE, LOCK_LIMIT)? == self.lock_raw,
             "project configuration or lockfile changed during the operation; retry against the current revision"
         );
         Ok(())
@@ -221,7 +218,7 @@ impl Workspace {
     }
 
     pub fn status(&self, json: bool, quiet: bool) -> Result<()> {
-        let local = LocalTree::load(&self.root, &self.config)?;
+        let local = LocalTree::load(&self.files, &self.config)?;
         let entries: Vec<_> = self
             .paths(&local)
             .into_iter()
@@ -252,30 +249,7 @@ impl Workspace {
         remote: &dyn Store,
         quiet: bool,
     ) -> Result<()> {
-        let mut selected = Files::new();
-        let mut names = BTreeMap::new();
-        for argument in arguments {
-            let path = self.selection(argument, cwd)?;
-            check_spelling(&self.root, &path)?;
-            let mut scanned = LocalTree::default();
-            let is_root = self.config.roots.contains(&path);
-            scanned.visit(&self.root, &path, is_root)?;
-            ensure!(
-                !scanned.files.is_empty() || scanned.dirs.contains(&path),
-                "managed path {path:?} is missing"
-            );
-            for (key, value) in scanned.files {
-                let folded = fold(&key);
-                if let Some(existing) = names.insert(folded, key.clone()) {
-                    ensure!(
-                        existing == key,
-                        "selected paths {existing:?} and {key:?} collide"
-                    );
-                }
-                selected.insert(key, value);
-            }
-        }
-        ensure!(!selected.is_empty(), "no regular files selected");
+        let selected = self.selected_files(arguments, cwd)?;
         let mut next = self.desired.clone();
         for (path, hash) in &selected {
             let baseline = self.baseline.files.get(path);
@@ -293,7 +267,8 @@ impl Workspace {
         for (path, hash) in &selected {
             if uploaded.insert(*hash) {
                 let (staged_hash, file) =
-                    snapshot(&local_path(&self.root, path), &self.state.directory)?;
+                    snapshot(self.files.open_file(path)?, &self.state.directory)
+                        .with_context(|| format!("stage {path:?}"))?;
                 ensure!(
                     staged_hash == *hash,
                     "{path:?} changed before it could be staged"
@@ -313,7 +288,7 @@ impl Workspace {
         }
         for (path, hash) in &selected {
             ensure!(
-                current(&self.root, path)? == Some(*hash),
+                self.files.hash(path)? == Some(*hash),
                 "{path:?} changed while uploading; run add again when editing is finished"
             );
         }
@@ -474,6 +449,60 @@ impl Workspace {
         Ok(path)
     }
 
+    fn selected_files(&self, arguments: &[String], cwd: &Path) -> Result<Files> {
+        let mut selected = Files::new();
+        let mut names = BTreeMap::new();
+        for argument in arguments {
+            let path = self.selection(argument, cwd)?;
+            check_spelling(&self.files, &path)?;
+            let mut scanned = LocalTree::default();
+            let is_root = self.config.roots.contains(&path);
+            scanned.visit(&self.files, &path, is_root)?;
+            ensure!(
+                !scanned.files.is_empty() || scanned.dirs.contains(&path),
+                "managed path {path:?} is missing"
+            );
+            for (key, value) in scanned.files {
+                let folded = fold(&key);
+                if let Some(existing) = names.insert(folded, key.clone()) {
+                    ensure!(
+                        existing == key,
+                        "selected paths {existing:?} and {key:?} collide"
+                    );
+                }
+                selected.insert(key, value);
+            }
+        }
+        ensure!(!selected.is_empty(), "no regular files selected");
+        Ok(selected)
+    }
+
+    pub fn unprotect(&self, arguments: &[String], cwd: &Path, quiet: bool) -> Result<()> {
+        for (path, hash) in self.selected_files(arguments, cwd)? {
+            let (parent, name) = project_fs::split(&path);
+            let parent = self
+                .files
+                .directory(parent, false)?
+                .context("managed parent disappeared")?;
+            let source = project_fs::open_at(&parent, name)?;
+            let temp = worktrees::materialize(&parent, source, None)?;
+            let mut copy = &temp.file;
+            std::io::Seek::rewind(&mut copy)?;
+            self.check_revision()?;
+            ensure!(
+                Hash::reader(copy)? == hash
+                    && Hash::reader(project_fs::open_at(&parent, name)?)? == hash,
+                "local file {path:?} changed during unprotect"
+            );
+            temp.persist(name, true)
+                .with_context(|| format!("unprotect {path:?}"))?;
+            if !quiet {
+                eprintln!("Made writable {path}");
+            }
+        }
+        Ok(())
+    }
+
     fn commit_lock(
         &mut self,
         next: Vec<u8>,
@@ -488,7 +517,7 @@ impl Workspace {
         self.state.save_baseline(&self.baseline)?;
         self.check_revision()?;
         if next != self.lock_raw {
-            fsutil::atomic_write(&self.root.join(LOCKFILE), next.as_slice(), true)?;
+            self.files.write(LOCKFILE, &next, true)?;
         }
         self.baseline.pending = None;
         for (path, digest) in changes {
@@ -503,7 +532,7 @@ impl Workspace {
         restore_missing: bool,
         quiet: bool,
     ) -> Result<()> {
-        let local = LocalTree::load(&self.root, &self.config)?;
+        let local = LocalTree::load(&self.files, &self.config)?;
         let mut conflicts = Vec::new();
         let mut plan = BTreeMap::new();
         let mut baseline_updates = BTreeMap::new();
@@ -543,11 +572,14 @@ impl Workspace {
             if to.is_none() {
                 continue;
             }
-            check_spelling(&self.root, path)?;
+            check_spelling(&self.files, path)?;
             for (offset, _) in path.match_indices('/') {
                 let parent = &path[..offset];
-                let parent_path = local_path(&self.root, parent);
-                if fsutil::check_path(&parent_path)?.is_some_and(|meta| !meta.is_dir()) {
+                if self
+                    .files
+                    .metadata(parent)?
+                    .is_some_and(|meta| !meta.is_dir())
+                {
                     ensure!(
                         deletes.contains(parent),
                         "local file {parent:?} blocks {path:?}"
@@ -575,12 +607,30 @@ impl Workspace {
             cache: &self.state.cache,
             remote,
         };
+        let worktrees = plan
+            .values()
+            .any(|(_, hash)| hash.is_some())
+            .then(|| Worktrees::discover(&self.root))
+            .flatten();
         let mut staged = BTreeMap::new();
-        for (_, hash) in plan.values().filter(|(_, hash)| hash.is_some()) {
-            let hash = hash.context("missing desired digest")?;
+        for (path, (_, to)) in &plan {
+            let Some(hash) = *to else { continue };
             if let std::collections::btree_map::Entry::Vacant(entry) = staged.entry(hash) {
-                let mut file = tempfile::NamedTempFile::new_in(&self.state.directory)?;
-                content.materialize(hash, file.as_file_mut())?;
+                let file = if let Some(file) =
+                    worktrees.as_ref().and_then(|trees| trees.stage(path, hash))
+                {
+                    file
+                } else {
+                    let mut file = match worktrees
+                        .as_ref()
+                        .and_then(|trees| trees.temporary_file().ok())
+                    {
+                        Some(file) => file,
+                        None => tempfile::NamedTempFile::new_in(&self.state.directory)?,
+                    };
+                    content.materialize(hash, file.as_file_mut())?;
+                    file.into_file()
+                };
                 entry.insert(file);
             }
         }
@@ -592,19 +642,28 @@ impl Workspace {
             }
         }
         for dir in remove_dirs.iter().rev() {
-            let path = local_path(&self.root, dir);
             self.check_revision()?;
+            let (parent, name) = project_fs::split(dir);
+            let parent = self
+                .files
+                .directory(parent, false)?
+                .context("managed directory parent disappeared")?;
             ensure!(
-                fsutil::check_path(&path)?.is_some_and(|m| m.is_dir()),
+                project_fs::metadata_at(&parent, name)?.is_some_and(|m| m.is_dir()),
                 "directory {dir:?} changed during sync"
             );
-            fs::remove_dir(&path).with_context(|| {
+            parent.remove_dir(name).with_context(|| {
                 format!("remove empty directory {dir:?} for file/directory transition")
             })?;
         }
         for (path, (from, to)) in &plan {
             if let Some(hash) = to {
-                self.apply_sync(path, *from, Some(*hash), Some(&staged[hash]))?;
+                self.apply_sync(
+                    path,
+                    *from,
+                    Some(*hash),
+                    Some((&staged[hash], worktrees.as_ref())),
+                )?;
                 if !quiet {
                     eprintln!("Materialized {path}");
                 }
@@ -612,7 +671,7 @@ impl Workspace {
         }
         self.check_revision()?;
         for (path, hash) in baseline_updates {
-            if current(&self.root, &path)? == hash {
+            if self.files.hash(&path)? == hash {
                 self.baseline.record(path, hash);
             }
         }
@@ -624,23 +683,27 @@ impl Workspace {
         path: &str,
         from: Option<Hash>,
         to: Option<Hash>,
-        staged: Option<&tempfile::NamedTempFile>,
+        staged: Option<(&std::fs::File, Option<&Worktrees>)>,
     ) -> Result<()> {
-        let full_path = local_path(&self.root, path);
-        let parent = full_path.parent().context("asset has no parent")?;
         self.check_revision()?;
-        check_spelling(&self.root, path)?;
+        check_spelling(&self.files, path)?;
         ensure!(
-            current(&self.root, path)? == from,
+            self.files.hash(path)? == from,
             "local file {path:?} changed during sync"
         );
-        let mut replacement = None;
-        if let Some(staged) = staged {
-            fs::create_dir_all(parent).with_context(|| format!("create directory for {path:?}"))?;
-            let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-            std::io::copy(&mut staged.reopen()?, &mut temp)?;
-            replacement = Some(temp);
-        }
+        let (parent, name) = project_fs::split(path);
+        let parent = self
+            .files
+            .directory(parent, staged.is_some())?
+            .with_context(|| format!("open parent directory for {path:?}"))?;
+        let replacement = match (staged, to) {
+            (Some((staged, trees)), Some(hash)) => Some(worktrees::materialize(
+                &parent,
+                staged.try_clone()?,
+                trees.map(|trees| (trees, hash)),
+            )?),
+            _ => None,
+        };
         self.baseline.pending = Some(Pending::Sync {
             path: path.to_owned(),
             from,
@@ -649,14 +712,16 @@ impl Workspace {
         self.state.save_baseline(&self.baseline)?;
         self.check_revision()?;
         ensure!(
-            current(&self.root, path)? == from,
+            self.files.hash(path)? == from,
             "local file {path:?} changed during sync"
         );
         if let Some(temp) = replacement {
-            fsutil::persist(temp, &full_path, from.is_some()).with_context(|| format!("replace {path:?}; close applications with the file open and check Windows path length"))?;
+            temp.persist(name, from.is_some()).with_context(|| format!("replace {path:?}; close applications with the file open and check Windows path length"))?;
         } else {
-            fs::remove_file(&full_path).with_context(|| format!("remove managed file {path:?}"))?;
-            fsutil::sync_dir(parent)?;
+            parent
+                .remove_file(name)
+                .with_context(|| format!("remove managed file {path:?}"))?;
+            project_fs::sync_dir(&parent)?;
         }
         self.baseline.pending = None;
         self.baseline.record(path.to_owned(), to);
@@ -673,7 +738,7 @@ impl Workspace {
             }
             return Ok(());
         }
-        let local = LocalTree::load(&self.root, &self.config)?;
+        let local = LocalTree::load(&self.files, &self.config)?;
         let mut mismatches: Vec<_> = self
             .desired
             .iter()

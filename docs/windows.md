@@ -2,6 +2,10 @@
 
 Build or obtain an x86-64 Windows MSVC release executable. The Windows build uses the static MSVC CRT. On Windows, Kiste uses Credential Manager and per-user application directories. A portable binary can run by absolute path with no installer, administrator privileges, Rust toolchain, or global PATH changes.
 
+Worktrees using the same store share downloaded objects. On a volume that supports block cloning, such as ReFS, Kiste tries to share blocks between verified files while keeping each file writable. When cloning is unavailable, Kiste uses write-protected hard links for assets it materializes into Git worktrees on the same NTFS volume as the repository metadata. Worktrees on other volumes can fall back to writable copies. [Windows block cloning](https://learn.microsoft.com/en-us/windows/win32/fileio/block-cloning), [Windows hard links](https://learn.microsoft.com/en-us/windows/win32/fileio/hard-links-and-junctions)
+
+Run `kiste unprotect assets/example.zip` before editing a shared file, or `kiste unprotect assets/maps` for a directory. It keeps the current bytes and replaces the selected checkout's link with a writable file. Afterwards, use `kiste add` to record changes as usual. `kiste gc --local --execute` prunes cached shared files once no worktree links to them.
+
 For project integration, pin an exact artifact URL and SHA-256 checksum in your project. The launcher should verify the executable before invoking it and stop if the download, verification, or sync fails. The following PowerShell function expects a URL for a raw Windows executable and its pinned checksum. Call it from the project launcher with your release details.
 
 ```powershell

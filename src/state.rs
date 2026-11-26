@@ -1,7 +1,8 @@
 use crate::{
     content::Cache,
     fsutil,
-    model::{Files, Hash, LOCK_LIMIT, beneath, file_hash, local_path, portable},
+    model::{Files, Hash, LOCK_LIMIT, beneath, portable},
+    project_fs::ProjectDir,
 };
 use anyhow::{Context, Result, ensure};
 use directories::ProjectDirs;
@@ -68,7 +69,7 @@ impl State {
 
     pub fn baseline(
         &self,
-        project: &Path,
+        project: &ProjectDir,
         lock_bytes: &[u8],
         roots: &[String],
     ) -> Result<Baseline> {
@@ -91,12 +92,7 @@ impl State {
                         roots.iter().any(|root| beneath(&path, root)),
                         "pending path is outside currently managed roots; restore kiste.ncl to recover"
                     );
-                    let local = local_path(project, &path);
-                    let current = if fsutil::check_path(&local)?.is_some_and(|m| m.is_file()) {
-                        Some(file_hash(&local)?)
-                    } else {
-                        None
-                    };
+                    let current = project.hash(&path)?;
                     if current == to {
                         state.record(path, to);
                     } else if current != from
