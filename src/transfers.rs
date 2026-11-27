@@ -15,6 +15,7 @@ use std::{
 };
 
 static DISPLAY: LazyLock<MultiProgress> = LazyLock::new(MultiProgress::new);
+static FILE_ROW: LazyLock<FileRow> = LazyLock::new(|| FileRow::new(Term::stderr().size().1.into()));
 
 pub fn suspend_display<R>(f: impl FnOnce() -> R) -> R {
     DISPLAY.suspend(f)
@@ -92,21 +93,48 @@ fn file_label(path: &str, width: usize) -> Cow<'_, str> {
     Cow::Owned(format!("{prefix}{suffix}"))
 }
 
+struct FileRow {
+    label_width: usize,
+    bar_width: usize,
+    compact: bool,
+}
+
+impl FileRow {
+    fn new(columns: usize) -> Self {
+        let compact = columns < 64;
+        let stats_width = if compact { 5 } else { 34 };
+        // The phase, separators and brackets occupy another 16 columns.
+        let available = columns.saturating_sub(16 + stats_width);
+        let bar_width = (available / 3).clamp(4, 48);
+        let label_width = available.saturating_sub(bar_width).clamp(6, 64);
+        Self {
+            label_width,
+            bar_width,
+            compact,
+        }
+    }
+}
+
 fn add_file_bar(
     name: &str,
     size: u64,
     before: Option<&ProgressBar>,
     downloading: bool,
 ) -> ProgressBar {
-    let columns = usize::from(Term::stderr().size().1);
-    let label_width = columns.saturating_sub(58).clamp(12, 64);
-    let stats = if downloading {
+    let FileRow {
+        label_width,
+        bar_width,
+        compact,
+    } = *FILE_ROW;
+    let stats = if compact {
+        "{percent}%"
+    } else if downloading {
         "{bytes}/{total_bytes} {bytes_per_sec}"
     } else {
         "{bytes}/{total_bytes} raw"
     };
     let style = style(&format!(
-        "{{prefix:11}} {{msg:{label_width}!}} [{{wide_bar:.cyan/dim}}] {stats}"
+        "{{prefix:11}} {{msg:{label_width}!}} [{{bar:{bar_width}.cyan/dim}}] {stats}"
     ));
     let row = ProgressBar::hidden()
         .with_style(style)
