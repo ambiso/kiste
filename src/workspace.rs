@@ -2,15 +2,15 @@ use crate::{
     config::{CONFIG_LIMIT, Config, Storage},
     content::{
         Content, push_file, save_file, snapshot, snapshot_stream, verify_published_file,
-        verify_remote,
+        verify_remote, verify_remote_whole,
     },
     model::{
-        CONFIG, Files, Hash, LOCK_LIMIT, LOCKFILE, beneath, component, fold, lock_bytes,
-        parse_lock, portable, reserved_project_path,
+        CONFIG, FilePin, Files, Hash, LOCK_LIMIT, LOCKFILE, Pins, beneath, component, fold,
+        lock_bytes, parse_lock, portable, reserved_project_path,
     },
     project_fs::{self, ProjectDir},
     state::{Baseline, Pending, State},
-    storage::{Interrupted, Kind, Lease, Object, Store},
+    storage::{Interrupted, Lease, Object, Store},
     transfers::{self, PushProgress, ReadProgress, Transfers, Upload},
     worktrees::{self, Worktrees},
 };
@@ -34,7 +34,7 @@ pub struct Workspace {
     pub effective_storage: Storage,
     pub config_raw: Vec<u8>,
     pub lock_raw: Vec<u8>,
-    pub desired: Files,
+    pub desired: Pins,
     pub state: State,
     files: ProjectDir,
     baseline: Baseline,
@@ -240,7 +240,7 @@ impl Workspace {
                 status: classify(
                     self.baseline.files.get(path).copied(),
                     local.files.get(path).copied(),
-                    self.desired.get(path).copied(),
+                    self.desired.get(path).copied().map(FilePin::hash),
                 ),
             })
             .collect();
@@ -266,12 +266,17 @@ impl Workspace {
         let mut next = self.desired.clone();
         for (path, hash) in &selected {
             let baseline = self.baseline.files.get(path);
-            let desired = self.desired.get(path);
+            let desired = self.desired.get(path).copied().map(FilePin::hash);
             ensure!(
-                allow_stale || baseline != Some(hash) || desired == Some(hash),
+                allow_stale || baseline != Some(hash) || desired == Some(*hash),
                 "{path:?} is unchanged from the previous checkout but differs from kiste.lock; sync first or use --allow-stale"
             );
-            next.insert(path.clone(), *hash);
+            let size = self
+                .files
+                .metadata(path)?
+                .context("selected file disappeared")?
+                .len();
+            next.insert(path.clone(), self.config.pin(path, *hash, size));
         }
         let encoded = lock_bytes(&next, &self.config.roots)?;
         let lease = remote.map(Store::lock).transpose()?.flatten();
@@ -279,19 +284,25 @@ impl Workspace {
             remote.begin_publish(lease.as_deref())?;
         }
         let mut saved = BTreeSet::new();
-        for (path, hash) in &selected {
-            if saved.insert(*hash) {
-                let (staged_hash, file) =
-                    snapshot(self.files.open_file(path)?, &self.state.directory)
+        for path in selected.keys() {
+            let pin = next[path];
+            if saved.insert(pin) {
+                let source = self.files.open_file(path)?;
+                let file = if matches!(pin, FilePin::Chunked(_)) {
+                    let (staged_hash, file) = snapshot(source, &self.state.directory)
                         .with_context(|| format!("stage {path:?}"))?;
-                ensure!(
-                    staged_hash == *hash,
-                    "{path:?} changed before it could be staged"
-                );
+                    ensure!(
+                        staged_hash == pin.hash(),
+                        "{path:?} changed before it could be staged"
+                    );
+                    file
+                } else {
+                    source
+                };
                 let progress = Upload::new(path, file.metadata()?.len(), quiet);
                 save_file(
                     file,
-                    *hash,
+                    pin,
                     (&self.config.chunking, self.config.compression),
                     remote,
                     &self.state.cache,
@@ -440,7 +451,7 @@ impl Workspace {
         for path in files.keys() {
             // Validate the complete prospective tree before writing objects.
             next.entry(format!("{destination}/{path}"))
-                .or_insert_with(|| Hash::bytes(b""));
+                .or_insert_with(|| FilePin::Chunked(Hash::bytes(b"")));
         }
         lock_bytes(&next, &self.config.roots)?;
 
@@ -458,8 +469,8 @@ impl Workspace {
         let cache = &self.state.cache;
         let policy = (&self.config.chunking, self.config.compression);
         let lease_ref = lease.as_deref();
-        // Identical files share a descriptor, so only one worker needs to publish it.
-        let published = Mutex::new(BTreeMap::<Hash, Arc<Mutex<bool>>>::new());
+        let config = &self.config;
+        let published = Mutex::new(BTreeMap::<FilePin, Arc<Mutex<bool>>>::new());
         transfers::parallel(
             jobs,
             files.iter(),
@@ -503,9 +514,12 @@ impl Workspace {
                 drop(downloading);
                 let target = format!("{destination}/{path}");
                 ensure!(
-                    desired.get(&target).is_none_or(|locked| *locked == hash),
+                    desired
+                        .get(&target)
+                        .is_none_or(|locked| locked.hash() == hash),
                     "destination {target:?} is already recorded with different content; choose a different --into directory"
                 );
+                let pin = config.pin(&target, hash, file.size);
                 let span = tracing::debug_span!("source_publish", %path, %hash);
                 let _publishing = span.enter();
                 tracing::debug!("publishing source");
@@ -513,14 +527,14 @@ impl Workspace {
                 let entry = published
                     .lock()
                     .expect("enrollment publication map lock poisoned")
-                    .entry(hash)
+                    .entry(pin)
                     .or_default()
                     .clone();
                 let mut done = entry.lock().expect("enrollment publication lock poisoned");
                 if !*done {
                     save_file(
                         snapshot,
-                        hash,
+                        pin,
                         policy,
                         Some(remote),
                         cache,
@@ -528,11 +542,11 @@ impl Workspace {
                         &progress,
                     )
                     .with_context(|| format!("publish enrollment source {path:?}"))?;
-                    cache.acknowledge_push(hash)?;
+                    cache.acknowledge_push(pin)?;
                     *done = true;
                 }
                 tracing::debug!("source published");
-                Ok((target, hash))
+                Ok((target, pin))
             },
             |(target, hash)| {
                 next.insert(target, hash);
@@ -651,7 +665,7 @@ impl Workspace {
                 .directory(parent, false)?
                 .context("managed parent disappeared")?;
             let source = project_fs::open_at(&parent, name)?;
-            let temp = worktrees::materialize(&parent, source, None)?;
+            let temp = worktrees::materialize(&parent, source, None, None)?;
             let mut copy = &temp.file;
             std::io::Seek::rewind(&mut copy)?;
             self.check_revision()?;
@@ -706,7 +720,7 @@ impl Workspace {
         for path in self.paths(&local) {
             let b = self.baseline.files.get(path).copied();
             let l = local.files.get(path).copied();
-            let d = self.desired.get(path).copied();
+            let d = self.desired.get(path).copied().map(FilePin::hash);
             if l == d {
                 if b != d {
                     baseline_updates.insert(path.to_owned(), d);
@@ -780,23 +794,62 @@ impl Workspace {
             .flatten();
         let mut staged = BTreeMap::new();
         let mut prepared = BTreeMap::new();
+        let mut whole = BTreeMap::new();
         for (path, (_, to)) in &plan {
             let Some(hash) = *to else { continue };
-            if staged.contains_key(&hash) || prepared.contains_key(&hash) {
-                continue;
+            let pin = self.desired[path];
+            if let FilePin::Whole { size, .. } = pin {
+                if !staged.contains_key(&pin) && !whole.contains_key(&pin) {
+                    if content.cache.size(Object::for_pin(pin))?.is_some() {
+                        staged.insert(pin, content.prepare_whole(hash, size, None)?);
+                    } else {
+                        whole.insert(pin, (path.as_str(), hash, size));
+                    }
+                }
+            } else if !staged.contains_key(&pin) && !prepared.contains_key(&pin) {
+                if let Some(file) = worktrees.as_ref().and_then(|trees| trees.stage(path, hash)) {
+                    staged.insert(pin, file);
+                } else {
+                    prepared.insert(pin, (path.as_str(), content.prepare(hash)?));
+                }
             }
-            if let Some(file) = worktrees.as_ref().and_then(|trees| trees.stage(path, hash)) {
-                staged.insert(hash, file);
-            } else {
-                prepared.insert(hash, (path.as_str(), content.prepare(hash)?));
-            }
+        }
+        if !whole.is_empty() {
+            let store = remote()?;
+            let cache = content.cache;
+            let total = whole.values().try_fold(0u64, |total, (_, _, size)| {
+                total
+                    .checked_add(*size)
+                    .context("whole-file download size overflow")
+            })?;
+            let transfers = Transfers::new(total, quiet);
+            transfers::parallel(
+                jobs,
+                whole.into_iter(),
+                |(pin, (path, hash, size)), _| {
+                    let download = transfers.start(path, size);
+                    let file = Content {
+                        cache,
+                        remote: &|| Ok(store),
+                    }
+                    .prepare_whole(hash, size, Some(&download))?;
+                    download.finish();
+                    Ok((pin, file))
+                },
+                |(pin, file)| {
+                    staged.insert(pin, file);
+                    Ok(())
+                },
+                || Ok(()),
+            )?;
+            transfers.summarize("files");
         }
         content.download_chunks(
             prepared.values().map(|(path, file)| (*path, file)),
             jobs,
             quiet,
         )?;
-        for (hash, (_, prepared)) in prepared {
+        for (pin, (_, prepared)) in prepared {
             let mut file = match worktrees
                 .as_ref()
                 .and_then(|trees| trees.temporary_file().ok())
@@ -805,7 +858,7 @@ impl Workspace {
                 None => tempfile::NamedTempFile::new_in(&self.state.directory)?,
             };
             content.write_prepared(prepared, file.as_file_mut())?;
-            staged.insert(hash, file.into_file());
+            staged.insert(pin, file.into_file());
         }
         self.check_revision()?;
         let removed = deletes.len();
@@ -829,11 +882,12 @@ impl Workspace {
         }
         for (path, (from, to)) in &plan {
             if let Some(hash) = to {
+                let pin = self.desired[path];
                 self.apply_sync(
                     path,
                     *from,
                     Some(*hash),
-                    Some((&staged[hash], worktrees.as_ref())),
+                    Some((&staged[&pin], worktrees.as_ref(), pin)),
                 )?;
             }
         }
@@ -855,7 +909,7 @@ impl Workspace {
         path: &str,
         from: Option<Hash>,
         to: Option<Hash>,
-        staged: Option<(&std::fs::File, Option<&Worktrees>)>,
+        staged: Option<(&std::fs::File, Option<&Worktrees>, FilePin)>,
     ) -> Result<()> {
         self.check_revision()?;
         check_spelling(&self.files, path)?;
@@ -869,10 +923,14 @@ impl Workspace {
             .directory(parent, staged.is_some())?
             .with_context(|| format!("open parent directory for {path:?}"))?;
         let replacement = match (staged, to) {
-            (Some((staged, trees)), Some(hash)) => Some(worktrees::materialize(
+            (Some((staged, trees, pin)), Some(hash)) => Some(worktrees::materialize(
                 &parent,
                 staged.try_clone()?,
                 trees.map(|trees| (trees, hash)),
+                matches!(pin, FilePin::Whole { .. })
+                    .then(|| self.state.cache.path(Object::for_pin(pin)))
+                    .as_deref()
+                    .map(|path| (path, hash)),
             )?),
             _ => None,
         };
@@ -902,8 +960,23 @@ impl Workspace {
 
     pub fn verify(&self, remote: Option<&dyn Store>, clean: bool, quiet: bool) -> Result<()> {
         if let Some(store) = remote {
-            for hash in self.desired.values().copied().collect::<BTreeSet<_>>() {
-                verify_remote(store, hash, None, Some(&self.state.cache), &|| Ok(()), None)?;
+            for pin in self.desired.values().copied().collect::<BTreeSet<_>>() {
+                let hash = pin.hash();
+                match pin {
+                    FilePin::Chunked(_) => {
+                        verify_remote(
+                            store,
+                            hash,
+                            None,
+                            Some(&self.state.cache),
+                            &|| Ok(()),
+                            None,
+                        )?;
+                    }
+                    FilePin::Whole { size, .. } => {
+                        verify_remote_whole(store, hash, size, &|| Ok(()))?
+                    }
+                }
                 if !quiet {
                     eprintln!("Verified remote {}", hash.qualified());
                 }
@@ -914,7 +987,7 @@ impl Workspace {
         let mut mismatches: Vec<_> = self
             .desired
             .iter()
-            .filter(|(path, hash)| local.files.get(*path) != Some(*hash))
+            .filter(|(path, pin)| local.files.get(*path).copied() != Some(pin.hash()))
             .map(|(path, _)| path.as_str())
             .collect();
         if clean {
@@ -936,17 +1009,14 @@ impl Workspace {
             cache: &self.state.cache,
             remote: &|| bail!("verified descriptor has a missing cached chunk"),
         };
-        for hash in self.desired.values().copied().collect::<BTreeSet<_>>() {
-            if self
-                .state
-                .cache
-                .get(Object {
-                    kind: Kind::File,
-                    hash,
-                })?
-                .is_some()
-            {
-                content.materialize(hash, std::io::sink())?;
+        for pin in self.desired.values().copied().collect::<BTreeSet<_>>() {
+            if self.state.cache.size(Object::for_pin(pin))?.is_some() {
+                match pin {
+                    FilePin::Chunked(hash) => content.materialize(hash, std::io::sink())?,
+                    FilePin::Whole { hash, size } => {
+                        content.prepare_whole(hash, size, None)?;
+                    }
+                }
             }
         }
         if !quiet {

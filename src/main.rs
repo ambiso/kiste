@@ -18,7 +18,7 @@ mod worktrees;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use config::{Config, Storage, nickel_string};
-use model::{CONFIG, Files, LOCKFILE, lock_bytes};
+use model::{CONFIG, LOCKFILE, Pins, lock_bytes};
 use project_fs::ProjectDir;
 use std::{
     cell::OnceCell,
@@ -323,7 +323,7 @@ fn init(cwd: &Path, cli: &Cli, options: &Init) -> Result<()> {
         files.metadata(CONFIG)?.is_none() && files.metadata(LOCKFILE)?.is_none(),
         "{CONFIG} or {LOCKFILE} already exists"
     );
-    files.write(LOCKFILE, &lock_bytes(&Files::new(), &config.roots)?, false)?;
+    files.write(LOCKFILE, &lock_bytes(&Pins::new(), &config.roots)?, false)?;
     files
         .write(CONFIG, source.as_bytes(), false)
         .with_context(|| format!("write {CONFIG}; an empty {LOCKFILE} was created"))?;

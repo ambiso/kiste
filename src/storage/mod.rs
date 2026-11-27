@@ -2,12 +2,12 @@ pub mod dav;
 pub mod local;
 
 use crate::{
-    model::Hash,
+    model::{FilePin, Hash},
     transfers::{ReadProgress, Upload},
 };
 use anyhow::{Result, bail};
 use serde::Serialize;
-use std::{collections::BTreeMap, fmt, io::Read, time::SystemTime};
+use std::{collections::BTreeMap, fmt, fs::File, io::Read, time::SystemTime};
 
 const OBJECTS_DIRECTORY: &str = "objects";
 const OBJECTS_NAMESPACE: &str = "kiste-v1";
@@ -17,13 +17,17 @@ const OBJECTS_NAMESPACE: &str = "kiste-v1";
 pub enum Kind {
     File,
     Chunk,
+    Whole,
 }
 
 impl Kind {
+    pub const ALL: [Self; 3] = [Self::File, Self::Chunk, Self::Whole];
+
     pub fn directory(self) -> &'static str {
         match self {
             Self::File => "files",
             Self::Chunk => "chunks",
+            Self::Whole => "whole",
         }
     }
 }
@@ -35,6 +39,16 @@ pub struct Object {
 }
 
 impl Object {
+    pub fn for_pin(pin: FilePin) -> Self {
+        Self {
+            kind: match pin {
+                FilePin::Chunked(_) => Kind::File,
+                FilePin::Whole { .. } => Kind::Whole,
+            },
+            hash: pin.hash(),
+        }
+    }
+
     pub fn segments(self) -> [String; 5] {
         let hash = self.hash.to_string();
         [
@@ -91,7 +105,18 @@ pub trait Store: Sync {
         Ok(data)
     }
 
-    fn chunk_sizes(&self, hashes: &[Hash]) -> Result<BTreeMap<Hash, u64>>;
+    fn object_sizes(&self, kind: Kind, hashes: &[Hash]) -> Result<BTreeMap<Hash, u64>>;
+
+    fn open_whole(&self, hash: Hash) -> Result<Option<Box<dyn Read>>>;
+
+    fn publish_whole(
+        &self,
+        hash: Hash,
+        size: u64,
+        source: &File,
+        guard: Option<&dyn Lease>,
+        progress: &Upload<'_>,
+    ) -> Result<bool>;
 
     /// True if this call published the bytes; false if the final name already exists.
     fn publish(

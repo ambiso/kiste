@@ -1,9 +1,10 @@
 use crate::{
     config::{Chunking, Compression},
     fsutil,
-    model::{CHUNK_LIMIT, Chunk, DESCRIPTOR_LIMIT, Descriptor, FILE_LIMIT, Hash},
-    storage::{Kind, Lease, Object, Store},
-    transfers::{self, FileDownload, PushProgress, Transfers, Upload},
+    model::{CHUNK_LIMIT, Chunk, DESCRIPTOR_LIMIT, Descriptor, FILE_LIMIT, FilePin, Hash},
+    project_fs::{ProjectDir, StagedFile},
+    storage::{Interrupted, Kind, Lease, Object, Store},
+    transfers::{self, Download, FileDownload, PushProgress, Transfers, Upload},
 };
 use anyhow::{Context, Result, bail, ensure};
 use fastcdc::v2020::StreamCDC;
@@ -11,7 +12,7 @@ use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fs::{self, File},
-    io::{Read, Seek, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -20,7 +21,7 @@ pub struct Cache {
 }
 
 impl Cache {
-    fn path(&self, object: Object) -> PathBuf {
+    pub fn path(&self, object: Object) -> PathBuf {
         self.objects
             .join(object.segments().iter().collect::<PathBuf>())
     }
@@ -33,6 +34,7 @@ impl Cache {
         let limit = match object.kind {
             Kind::File => DESCRIPTOR_LIMIT,
             Kind::Chunk => CHUNK_LIMIT + 1,
+            Kind::Whole => bail!("whole files must be streamed"),
         };
         Ok(Some(fsutil::read(&path, limit)?))
     }
@@ -73,20 +75,24 @@ impl Cache {
         }
     }
 
-    fn pending_path(&self, hash: Hash) -> PathBuf {
-        self.objects.join("pending").join(hash.to_string())
+    fn pending_path(&self, pin: FilePin) -> PathBuf {
+        let name = match pin {
+            FilePin::Chunked(hash) => hash.to_string(),
+            FilePin::Whole { hash, .. } => format!("whole-{hash}"),
+        };
+        self.objects.join("pending").join(name)
     }
 
-    pub fn is_pending(&self, hash: Hash) -> Result<bool> {
-        Ok(fsutil::check_path(&self.pending_path(hash))?.is_some())
+    pub fn is_pending(&self, pin: FilePin) -> Result<bool> {
+        Ok(fsutil::check_path(&self.pending_path(pin))?.is_some())
     }
 
-    pub fn protect(&self, hash: Hash) -> Result<()> {
-        Self::install(&self.pending_path(hash), b"")
+    pub fn protect(&self, pin: FilePin) -> Result<()> {
+        Self::install(&self.pending_path(pin), b"")
     }
 
-    pub fn acknowledge_push(&self, hash: Hash) -> Result<()> {
-        match fs::remove_file(self.pending_path(hash)) {
+    pub fn acknowledge_push(&self, pin: FilePin) -> Result<()> {
+        match fs::remove_file(self.pending_path(pin)) {
             Ok(()) => fsutil::sync_dir(&self.objects.join("pending")),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err.into()),
@@ -103,6 +109,16 @@ impl Cache {
                 let name = name.to_str().context("invalid pending publication name")?;
                 // Atomic installation can leave a temporary file if a process is killed.
                 if name.starts_with(".tmp") {
+                    continue;
+                }
+                if let Some(hex) = name.strip_prefix("whole-") {
+                    let key = object(Kind::Whole, Hash::parse(hex)?);
+                    ensure!(
+                        self.size(key)?.is_some(),
+                        "missing pending whole file {}",
+                        key.hash
+                    );
+                    objects.insert(key);
                     continue;
                 }
                 let hash = Hash::parse(name)?;
@@ -129,10 +145,96 @@ impl Cache {
         self.get(key)?
             .with_context(|| format!("{} object {} is not cached", key.kind.directory(), key.hash))
     }
+
+    fn open_whole(&self, hash: Hash) -> Result<Option<File>> {
+        let path = self.path(object(Kind::Whole, hash));
+        fsutil::check_path(&path)?
+            .map(|_| fsutil::open(&path))
+            .transpose()
+    }
+
+    fn save_whole(&self, hash: Hash, write: impl FnOnce(&mut File) -> Result<()>) -> Result<File> {
+        let path = self.path(object(Kind::Whole, hash));
+        let parent = path.parent().context("missing cache directory")?;
+        fsutil::check_path(parent)?;
+        fs::create_dir_all(parent)?;
+        let root = ProjectDir::open(parent)?;
+        let dir = root.directory("", false)?.context("open cache directory")?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("invalid object name")?;
+        let mut temp = StagedFile::new(&dir)?;
+        write(&mut temp.file)?;
+        #[cfg(windows)]
+        let _ = crate::worktrees::protect_whole(&temp);
+        match temp.persist(name, false) {
+            Ok(()) => {}
+            Err(err)
+                if err
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|err| err.kind() == io::ErrorKind::AlreadyExists) => {}
+            Err(err) => return Err(err),
+        }
+        crate::project_fs::open_at(&dir, name)
+    }
 }
 
 fn object(kind: Kind, hash: Hash) -> Object {
     Object { kind, hash }
+}
+
+pub fn verify_whole_stream(
+    mut reader: impl Read,
+    mut output: impl Write,
+    hash: Hash,
+    size: u64,
+    tick: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    let mut hasher = Sha256::new();
+    let mut read = 0u64;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        tick()?;
+        let n = match reader.read(&mut buffer) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.get_ref().is_some_and(|inner| inner.is::<Interrupted>()) => {
+                return Err(err
+                    .into_inner()
+                    .expect("interrupted stream cause")
+                    .downcast::<Interrupted>()
+                    .expect("checked interruption")
+                    .into());
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if n == 0 {
+            break;
+        }
+        read += n as u64;
+        ensure!(read <= size, "whole file {hash} exceeds its locked size");
+        hasher.update(&buffer[..n]);
+        output.write_all(&buffer[..n])?;
+    }
+    ensure!(
+        read == size && Hash::finish(hasher) == hash,
+        "SHA-256 or size mismatch for whole file {hash}"
+    );
+    Ok(())
+}
+
+pub fn verify_remote_whole(
+    store: &dyn Store,
+    hash: Hash,
+    size: u64,
+    tick: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    tick()?;
+    let source = store
+        .open_whole(hash)?
+        .with_context(|| format!("missing remote whole file {hash}"))?;
+    verify_whole_stream(source, io::sink(), hash, size, tick)
 }
 
 fn encode_chunk(raw: &[u8], compression: Compression) -> Result<Vec<u8>> {
@@ -267,6 +369,38 @@ struct ChunkDownload<'a> {
 }
 
 impl Content<'_, '_> {
+    pub fn prepare_whole(
+        &self,
+        hash: Hash,
+        size: u64,
+        download: Option<&Download<'_>>,
+    ) -> Result<File> {
+        let tick = || Ok(());
+        let verify = |file: &File| verify_whole_stream(file, io::sink(), hash, size, &tick);
+        let file = if let Some(file) = self.cache.open_whole(hash)? {
+            verify(&file)?;
+            file
+        } else {
+            let source = (self.remote)()?
+                .open_whole(hash)?
+                .with_context(|| format!("missing remote whole file {hash}"))?;
+            self.cache.save_whole(hash, |file| {
+                if let Some(progress) = download {
+                    verify_whole_stream(
+                        transfers::track_read(source, progress),
+                        file,
+                        hash,
+                        size,
+                        &tick,
+                    )
+                } else {
+                    verify_whole_stream(source, file, hash, size, &tick)
+                }
+            })?
+        };
+        Ok(file)
+    }
+
     pub fn materialize(&self, hash: Hash, writer: impl Write) -> Result<()> {
         self.write_prepared(self.prepare(hash)?, writer)
     }
@@ -502,7 +636,7 @@ fn store_descriptor(
 
 pub fn save_file(
     source: File,
-    hash: Hash,
+    pin: FilePin,
     policy: (&Chunking, Compression),
     store: Option<&dyn Store>,
     cache: &Cache,
@@ -514,6 +648,40 @@ pub fn save_file(
         lease.map_or(Ok(()), Lease::check)
     };
     tick()?;
+    if let FilePin::Whole { hash, size } = pin {
+        let file = if let Some(file) = cache.open_whole(hash)? {
+            verify_whole_stream(&file, io::sink(), hash, size, &tick)?;
+            file
+        } else {
+            cache.save_whole(hash, |file| {
+                if reflink_copy::reflink_file(&source, file).is_ok() {
+                    return verify_whole_stream(&*file, io::sink(), hash, size, &tick);
+                }
+                file.set_len(0)?;
+                file.rewind()?;
+                let mut source = source;
+                source.rewind()?;
+                verify_whole_stream(source, file, hash, size, &tick)
+            })?
+        };
+        if let Some(store) = store {
+            if let Some(source) = store.open_whole(hash)? {
+                let download = progress.read_chunk(size);
+                transfers::ReadProgress::start_body(&download, Some(size));
+                verify_whole_stream(
+                    transfers::track_read(source, &download),
+                    io::sink(),
+                    hash,
+                    size,
+                    &tick,
+                )?;
+            } else {
+                publish_whole(store, hash, size, &file, lease, progress, &tick)?;
+            }
+        }
+        return Ok(());
+    }
+    let hash = pin.hash();
     let key = object(Kind::File, hash);
     if let Some(store) = store {
         if let Some(existing) = store.get(key)? {
@@ -586,7 +754,7 @@ pub fn save_file(
 }
 
 pub fn verify_published_file(
-    hash: Hash,
+    pin: FilePin,
     path: &str,
     store: &dyn Store,
     cache: &Cache,
@@ -594,6 +762,24 @@ pub fn verify_published_file(
     push: &PushProgress,
 ) -> Result<bool> {
     tick()?;
+    if let FilePin::Whole { hash, size } = pin {
+        let progress = push.start_file(path, size);
+        progress.phase("Waiting");
+        let Some(source) = store.open_whole(hash)? else {
+            return Ok(false);
+        };
+        let download = progress.read_chunk(size);
+        transfers::ReadProgress::start_body(&download, Some(size));
+        verify_whole_stream(
+            transfers::track_read(source, &download),
+            io::sink(),
+            hash,
+            size,
+            tick,
+        )?;
+        return Ok(true);
+    }
+    let hash = pin.hash();
     let key = object(Kind::File, hash);
     let Some(existing) = store.get(key)? else {
         return Ok(false);
@@ -612,7 +798,7 @@ pub fn verify_published_file(
 }
 
 pub fn push_file(
-    hash: Hash,
+    pin: FilePin,
     path: &str,
     store: &dyn Store,
     cache: &Cache,
@@ -621,6 +807,15 @@ pub fn push_file(
     push: &PushProgress,
 ) -> Result<()> {
     tick()?;
+    if let FilePin::Whole { hash, size } = pin {
+        let file = cache.open_whole(hash)?.with_context(|| {
+            format!("cannot push {path:?}; restore the locked bytes and run kiste add again")
+        })?;
+        verify_whole_stream(&file, io::sink(), hash, size, tick)?;
+        let progress = push.start_file(path, size);
+        return publish_whole(store, hash, size, &file, lease, &progress, tick);
+    }
+    let hash = pin.hash();
     let key = object(Kind::File, hash);
     let encoded = cache.require(key).with_context(|| {
         format!("cannot push {path:?}; restore the locked bytes and run kiste add again")
@@ -640,6 +835,42 @@ pub fn push_file(
         std::io::sink(),
     )?;
     store_descriptor(hash, &encoded, Some(store), cache, lease, &progress, tick)
+}
+
+fn publish_whole(
+    store: &dyn Store,
+    hash: Hash,
+    size: u64,
+    file: &File,
+    lease: Option<&dyn Lease>,
+    progress: &Upload<'_>,
+    tick: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    tick()?;
+    let publish = || store.publish_whole(hash, size, file, lease, progress);
+    let published = if let Some(guard) = lease.filter(|guard| guard.condition().is_some()) {
+        std::thread::scope(|scope| {
+            let (finish, stop) = std::sync::mpsc::channel::<()>();
+            let keeper = scope.spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    stop.recv_timeout(std::time::Duration::from_secs(5))
+                {
+                    guard.check()?;
+                }
+                Ok::<(), anyhow::Error>(())
+            });
+            let result = publish();
+            drop(finish);
+            keeper.join().expect("lease refresh thread panicked")?;
+            result
+        })?
+    } else {
+        publish()?
+    };
+    if !published {
+        verify_remote_whole(store, hash, size, tick)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

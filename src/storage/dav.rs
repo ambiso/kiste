@@ -20,7 +20,8 @@ use reqwest::{
 use roxmltree::{Document, Node};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{self, Cursor, Read},
+    fs::File,
+    io::{self, Cursor, Read, Seek},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant, SystemTime},
@@ -29,7 +30,7 @@ use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use uuid::Uuid;
 
 const XML_LIMIT: usize = 32 * 1024 * 1024;
-const ENROLLMENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const LEASE_REQUEST: &str = "Second-90";
 const LEASE_MARGIN: Duration = Duration::from_secs(25);
 const PROPERTIES: &str = r#"<?xml version="1.0"?>
@@ -53,22 +54,22 @@ pub struct Dav {
     base: Url,
     file_id: Option<String>,
     collections: Mutex<BTreeSet<String>>,
-    enrollment: Mutex<Option<EnrollmentClient>>,
+    enrollment: Mutex<Option<StreamingClient>>,
 }
 
 #[derive(Clone)]
-struct EnrollmentClient {
+struct StreamingClient {
     client: reqwest::Client,
     runtime: Arc<Runtime>,
 }
 
-struct EnrollmentBody {
+struct StreamingBody {
     response: reqwest::Response,
     runtime: Arc<Runtime>,
     pending: Bytes,
 }
 
-impl Read for EnrollmentBody {
+impl Read for StreamingBody {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if buffer.is_empty() {
             return Ok(0);
@@ -80,14 +81,11 @@ impl Read for EnrollmentBody {
                 .map_err(|err| {
                     let reason = if err.is_timeout() {
                         format!(
-                            "WebDAV sent no enrollment data for {} seconds",
-                            ENROLLMENT_IDLE_TIMEOUT.as_secs()
+                            "WebDAV sent no data for {} seconds",
+                            BODY_IDLE_TIMEOUT.as_secs()
                         )
                     } else {
-                        format!(
-                            "WebDAV enrollment download interrupted ({})",
-                            err.without_url()
-                        )
+                        format!("WebDAV download interrupted ({})", err.without_url())
                     };
                     io::Error::other(Interrupted(reason))
                 })?;
@@ -261,7 +259,7 @@ impl Dav {
         }
     }
 
-    fn enrollment_client(&self) -> Result<EnrollmentClient> {
+    fn streaming_client(&self) -> Result<StreamingClient> {
         let mut enrollment = self
             .enrollment
             .lock()
@@ -269,8 +267,8 @@ impl Dav {
         if let Some(client) = enrollment.as_ref() {
             return Ok(client.clone());
         }
-        let client = EnrollmentClient {
-            client: auth::enrollment_client(ENROLLMENT_IDLE_TIMEOUT)?,
+        let client = StreamingClient {
+            client: auth::enrollment_client(BODY_IDLE_TIMEOUT)?,
             runtime: Arc::new(
                 RuntimeBuilder::new_multi_thread()
                     .worker_threads(1)
@@ -706,10 +704,11 @@ impl Dav {
     fn stage_move(
         &self,
         url: &Url,
-        bytes: &[u8],
         guard: Option<&dyn Lease>,
         progress: &Upload<'_>,
-        raw_size: u64,
+        timeout: Duration,
+        body: impl Fn() -> Result<Body>,
+        matches: impl Fn(&Url) -> Result<Option<bool>>,
     ) -> Result<bool> {
         let staging = url_path(
             &self.base,
@@ -720,23 +719,16 @@ impl Dav {
                 &Uuid::new_v4().to_string(),
             ],
         );
-        let size = bytes.len() as u64;
         let res = Self::send_with_lock_retry(
             || {
                 if let Some(guard) = guard {
                     guard.check()?;
                 }
-                let body = if progress.visible() {
-                    let phase = if raw_size == 0 { "Saving" } else { "Uploading" };
-                    let reader = progress.body(phase, Cursor::new(bytes.to_vec()), size, raw_size);
-                    Body::sized(reader, size)
-                } else {
-                    Body::from(bytes.to_vec())
-                };
                 Ok(self
                     .request("PUT", &staging)
+                    .timeout(timeout)
                     .header(header::IF_NONE_MATCH, "*")
-                    .body(body))
+                    .body(body()?))
             },
             "upload staged object",
         )?;
@@ -746,11 +738,8 @@ impl Dav {
         }
         let result = (|| {
             progress.phase("Verifying");
-            let readback = self
-                .get_url(&staging, bytes.len())?
-                .context("staged object disappeared")?;
             ensure!(
-                bytes == readback,
+                matches(&staging)?.context("staged object disappeared")?,
                 "staged object failed read-back verification"
             );
             progress.phase("Saving");
@@ -774,10 +763,7 @@ impl Dav {
                 Ok(response) => match response.status() {
                     StatusCode::CREATED => Ok(true),
                     StatusCode::PRECONDITION_FAILED => {
-                        if self
-                            .get_url(url, bytes.len().max(DESCRIPTOR_LIMIT).max(CHUNK_LIMIT + 1))?
-                            .is_some()
-                        {
+                        if matches(url)?.is_some() {
                             Ok(false)
                         } else {
                             Err(Self::failure("publish immutable object", response.status()))
@@ -786,9 +772,8 @@ impl Dav {
                     status => Err(Self::failure("publish immutable object", status)),
                 },
                 Err(err) if ready_to_send && err.downcast_ref::<Interrupted>().is_some() => {
-                    match self.get_url(url, DESCRIPTOR_LIMIT.max(CHUNK_LIMIT + 1))? {
-                        Some(published) if published == bytes => Ok(true),
-                        Some(_) => Ok(false),
+                    match matches(url)? {
+                        Some(same) => Ok(same),
                         None => Err(err),
                     }
                 }
@@ -801,6 +786,43 @@ impl Dav {
             let _ = Self::send(self.request("DELETE", &staging), "clean up staged object");
         }
         result
+    }
+
+    fn prepare_publication(&self, object: Object) -> Result<Url> {
+        let parts = object.segments();
+        self.mkcol(&parts[..4])?;
+        self.mkcol(&[
+            OBJECTS_DIRECTORY.into(),
+            OBJECTS_NAMESPACE.into(),
+            "tmp".into(),
+        ])?;
+        Ok(url_path(&self.base, parts))
+    }
+
+    fn open_whole_url(&self, url: &Url) -> Result<Option<StreamingBody>> {
+        let StreamingClient { client, runtime } = self.streaming_client()?;
+        Self::retry_read(None, || {
+            let mut request = client
+                .get(url.clone())
+                .header(header::CACHE_CONTROL, "no-cache");
+            if let Some(credentials) = &self.credentials {
+                request = request.basic_auth(&credentials.username, Some(&credentials.password));
+            }
+            let action = "read whole file";
+            let response = runtime
+                .block_on(async { request.send().await })
+                .map_err(|err| Self::request_error(err, action))?;
+            Self::check_transient(response.status(), response.headers(), action)?;
+            match response.status() {
+                StatusCode::OK => Ok(Some(StreamingBody {
+                    response,
+                    runtime: runtime.clone(),
+                    pending: Bytes::new(),
+                })),
+                StatusCode::NOT_FOUND => Ok(None),
+                status => Err(Self::failure(action, status)),
+            }
+        })
     }
 }
 
@@ -930,6 +952,7 @@ impl Store for Dav {
             match object.kind {
                 Kind::File => DESCRIPTOR_LIMIT,
                 Kind::Chunk => CHUNK_LIMIT + 1,
+                Kind::Whole => anyhow::bail!("whole files must be streamed"),
             },
         )
     }
@@ -946,7 +969,7 @@ impl Store for Dav {
         )
     }
 
-    fn chunk_sizes(&self, hashes: &[Hash]) -> Result<BTreeMap<Hash, u64>> {
+    fn object_sizes(&self, kind: Kind, hashes: &[Hash]) -> Result<BTreeMap<Hash, u64>> {
         let mut shards = BTreeMap::<String, BTreeMap<String, Hash>>::new();
         for &hash in hashes {
             let name = hash.to_string();
@@ -964,24 +987,73 @@ impl Store for Dav {
                 [
                     OBJECTS_DIRECTORY,
                     OBJECTS_NAMESPACE,
-                    Kind::Chunk.directory(),
+                    kind.directory(),
                     &prefix,
                 ],
             );
             let entries = self
                 .list_properties(&url, true, SIZE_PROPERTIES)?
-                .with_context(|| format!("missing chunk shard {prefix}"))?;
+                .with_context(|| format!("missing {} shard {prefix}", kind.directory()))?;
             for entry in entries {
                 if let Some(&hash) = wanted.get(&entry.name) {
-                    ensure!(!entry.collection, "stored chunk {hash} is a DAV collection");
+                    ensure!(
+                        !entry.collection,
+                        "stored object {hash} is a DAV collection"
+                    );
                     let size = entry
                         .size
-                        .with_context(|| format!("missing length for stored chunk {hash}"))?;
+                        .with_context(|| format!("missing length for stored object {hash}"))?;
                     sizes.insert(hash, size);
                 }
             }
         }
         Ok(sizes)
+    }
+
+    fn open_whole(&self, hash: Hash) -> Result<Option<Box<dyn Read>>> {
+        let object = Object {
+            kind: Kind::Whole,
+            hash,
+        };
+        Ok(self
+            .open_whole_url(&url_path(&self.base, object.segments()))?
+            .map(|body| Box::new(body) as Box<dyn Read>))
+    }
+
+    fn publish_whole(
+        &self,
+        hash: Hash,
+        size: u64,
+        source: &File,
+        guard: Option<&dyn Lease>,
+        progress: &Upload<'_>,
+    ) -> Result<bool> {
+        let url = self.prepare_publication(Object {
+            kind: Kind::Whole,
+            hash,
+        })?;
+        self.stage_move(
+            &url,
+            guard,
+            progress,
+            Duration::from_secs(1800),
+            || {
+                let mut file = source.try_clone()?;
+                file.rewind()?;
+                Ok(Body::sized(
+                    progress.body("Uploading", file, size, size),
+                    size,
+                ))
+            },
+            |url| {
+                let Some(body) = self.open_whole_url(url)? else {
+                    return Ok(None);
+                };
+                let tick = || guard.map_or(Ok(()), Lease::check);
+                crate::content::verify_whole_stream(body, io::sink(), hash, size, &tick)?;
+                Ok(Some(true))
+            },
+        )
     }
 
     fn publish(
@@ -992,19 +1064,26 @@ impl Store for Dav {
         progress: &Upload<'_>,
         raw_size: u64,
     ) -> Result<bool> {
-        let parts = object.segments();
-        self.mkcol(&parts[..4])?;
-        self.mkcol(&[
-            OBJECTS_DIRECTORY.into(),
-            OBJECTS_NAMESPACE.into(),
-            "tmp".into(),
-        ])?;
+        let url = self.prepare_publication(object)?;
         self.stage_move(
-            &url_path(&self.base, parts),
-            bytes,
+            &url,
             guard,
             progress,
-            raw_size,
+            HTTP_TIMEOUT,
+            || {
+                if !progress.visible() {
+                    return Ok(Body::from(bytes.to_vec()));
+                }
+                let phase = if raw_size == 0 { "Saving" } else { "Uploading" };
+                let size = bytes.len() as u64;
+                let reader = progress.body(phase, Cursor::new(bytes.to_vec()), size, raw_size);
+                Ok(Body::sized(reader, size))
+            },
+            |url| {
+                Ok(self
+                    .get_url(url, DESCRIPTOR_LIMIT.max(CHUNK_LIMIT + 1))?
+                    .map(|received| received == bytes))
+            },
         )
     }
 
@@ -1137,7 +1216,7 @@ impl Store for Dav {
             "objects is reserved for the Kiste store"
         );
         let url = url_path(&self.enrollment_base(directory)?, path.split('/'));
-        let EnrollmentClient { client, runtime } = self.enrollment_client()?;
+        let StreamingClient { client, runtime } = self.streaming_client()?;
         let mut request = client
             .get(url)
             .header(header::CACHE_CONTROL, "no-cache")
@@ -1169,7 +1248,7 @@ impl Store for Dav {
                 .is_none_or(|size| size == file.size),
             "source file length changed during enrollment"
         );
-        Ok(Box::new(EnrollmentBody {
+        Ok(Box::new(StreamingBody {
             response,
             runtime,
             pending: Bytes::new(),
@@ -1195,7 +1274,7 @@ impl Store for Dav {
             .list(&namespace.url, true)?
             .context("Kiste object namespace disappeared")?;
         let mut inventory = Vec::new();
-        for kind in [Kind::File, Kind::Chunk] {
+        for kind in Kind::ALL {
             let Some(group) = collection(&groups, kind.directory())? else {
                 continue;
             };

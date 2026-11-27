@@ -965,6 +965,68 @@ fn generic_webdav_enrolls_publishes_and_collects_only_managed_objects() {
 }
 
 #[test]
+fn whole_files_share_raw_webdav_objects_and_survive_gc_and_restore() {
+    let fixture = Fixture::initialize(Locking::Real, true);
+    let config = fixture.root.join("kiste.ncl");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        config,
+        text.replacen(
+            "version = 1,",
+            "version = 1, whole_file_extensions = [\"png\"],",
+            1,
+        ),
+    )
+    .unwrap();
+    let image = b"image bytes\x00\xff";
+    let first = fixture.root.join("assets/first.PNG");
+    let second = fixture.root.join("assets/second.png");
+    fs::write(&first, image).unwrap();
+    fs::write(&second, image).unwrap();
+    fs::write(fixture.root.join("assets/notes"), b"chunked notes").unwrap();
+    fixture.ok(&["add", "assets"]);
+    let lock = fs::read_to_string(fixture.root.join("kiste.lock")).unwrap();
+    assert!(lock.contains("\"version\": 2"));
+    assert_eq!(lock.matches("whole:sha256:").count(), 2);
+    let usage = fixture.ok(&["du", "--offline"]);
+    assert!(String::from_utf8_lossy(&usage.stdout).contains("Unique raw objects"));
+    fixture.ok(&["gc", "--local", "--execute"]);
+    fixture.ok(&["push"]);
+    let orphan = fixture.root.join("assets/orphan.png");
+    fs::write(orphan, b"unreferenced whole object").unwrap();
+    fixture.ok(&["add", "--to-remote", "assets/orphan.png"]);
+    fixture.ok(&["rm", "assets/orphan.png"]);
+    fixture.ok(&[
+        "gc",
+        "--remote",
+        "--root",
+        "kiste.lock",
+        "--execute",
+        "--maintenance",
+    ]);
+    {
+        let server = fixture.server.state.lock().unwrap();
+        let blobs: Vec<_> = server
+            .nodes
+            .iter()
+            .filter(|(name, _)| name.contains("/objects/kiste-v1/whole/"))
+            .filter_map(|(_, resource)| resource.data.as_deref())
+            .collect();
+        assert_eq!(blobs, [image.as_slice()]);
+        assert_eq!(server.guarded_deletes, 1);
+    }
+    fixture.ok(&["gc", "--local", "--execute"]);
+    fs::remove_file(&first).unwrap();
+    fs::remove_file(&second).unwrap();
+    fixture.ok(&["sync", "--restore-missing"]);
+    fixture.ok(&["verify", "--remote"]);
+    fixture.ok(&["du"]);
+    fixture.ok(&["unprotect", "assets/first.PNG"]);
+    fs::write(first, b"edited").unwrap();
+    assert_eq!(fs::read(second).unwrap(), image);
+}
+
+#[test]
 fn du_reports_unpublished_files_without_credentials() {
     let fixture = Fixture::new(Locking::Real);
     fs::write(fixture.root.join("assets/map"), b"unpublished").unwrap();

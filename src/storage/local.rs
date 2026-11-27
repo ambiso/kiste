@@ -4,11 +4,11 @@ use crate::{
     model::{CHUNK_LIMIT, DESCRIPTOR_LIMIT, Hash},
     transfers::Upload,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::ErrorKind,
+    io::{self, ErrorKind, Read, Seek},
     path::{Path, PathBuf},
 };
 
@@ -43,7 +43,7 @@ impl Local {
 
     pub(crate) fn inventory_at(root: &Path, tick: &dyn Fn() -> Result<()>) -> Result<Vec<Listed>> {
         let mut entries = Vec::new();
-        for kind in [Kind::File, Kind::Chunk] {
+        for kind in Kind::ALL {
             let dir = root
                 .join(OBJECTS_DIRECTORY)
                 .join(OBJECTS_NAMESPACE)
@@ -100,44 +100,12 @@ impl Local {
         self.root
             .join(object.segments().iter().collect::<PathBuf>())
     }
-}
 
-impl Store for Local {
-    fn get(&self, object: Object) -> Result<Option<Vec<u8>>> {
-        let path = self.path(object);
-        if fsutil::check_path(&path)?.is_none() {
-            return Ok(None);
-        }
-        let limit = match object.kind {
-            Kind::File => DESCRIPTOR_LIMIT,
-            Kind::Chunk => CHUNK_LIMIT + 1,
-        };
-        Ok(Some(fsutil::read(&path, limit)?))
-    }
-
-    fn chunk_sizes(&self, hashes: &[Hash]) -> Result<BTreeMap<Hash, u64>> {
-        hashes
-            .iter()
-            .map(|&hash| {
-                let path = self.path(Object {
-                    kind: Kind::Chunk,
-                    hash,
-                });
-                let meta = fsutil::check_path(&path)?
-                    .with_context(|| format!("missing stored chunk {hash}"))?;
-                ensure!(meta.is_file(), "stored chunk {hash} is not a regular file");
-                Ok((hash, meta.len()))
-            })
-            .collect()
-    }
-
-    fn publish(
+    fn stage(
         &self,
         object: Object,
-        bytes: &[u8],
         guard: Option<&dyn Lease>,
-        progress: &Upload<'_>,
-        raw_size: u64,
+        write: impl FnOnce(&mut File) -> Result<()>,
     ) -> Result<bool> {
         ensure!(
             guard.is_some(),
@@ -149,8 +117,9 @@ impl Store for Local {
         }
         let parent = path.parent().context("missing object parent")?;
         fs::create_dir_all(parent)?;
-        let source = progress.body("Saving", bytes, bytes.len() as u64, raw_size);
-        match fsutil::atomic_write(&path, source, false) {
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        write(temp.as_file_mut())?;
+        match fsutil::persist(temp, &path, false) {
             Ok(()) => Ok(true),
             Err(err)
                 if err
@@ -161,6 +130,88 @@ impl Store for Local {
             }
             Err(err) => Err(err),
         }
+    }
+}
+
+impl Store for Local {
+    fn get(&self, object: Object) -> Result<Option<Vec<u8>>> {
+        let path = self.path(object);
+        if fsutil::check_path(&path)?.is_none() {
+            return Ok(None);
+        }
+        let limit = match object.kind {
+            Kind::File => DESCRIPTOR_LIMIT,
+            Kind::Chunk => CHUNK_LIMIT + 1,
+            Kind::Whole => bail!("whole files must be streamed"),
+        };
+        Ok(Some(fsutil::read(&path, limit)?))
+    }
+
+    fn object_sizes(&self, kind: Kind, hashes: &[Hash]) -> Result<BTreeMap<Hash, u64>> {
+        hashes
+            .iter()
+            .map(|&hash| {
+                let path = self.path(Object { kind, hash });
+                let meta = fsutil::check_path(&path)?
+                    .with_context(|| format!("missing stored object {hash}"))?;
+                ensure!(meta.is_file(), "stored object {hash} is not a regular file");
+                Ok((hash, meta.len()))
+            })
+            .collect()
+    }
+
+    fn open_whole(&self, hash: Hash) -> Result<Option<Box<dyn Read>>> {
+        let path = self.path(Object {
+            kind: Kind::Whole,
+            hash,
+        });
+        if fsutil::check_path(&path)?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(fsutil::open(&path)?)))
+    }
+
+    fn publish_whole(
+        &self,
+        hash: Hash,
+        size: u64,
+        source: &File,
+        guard: Option<&dyn Lease>,
+        progress: &Upload<'_>,
+    ) -> Result<bool> {
+        let mut source = source.try_clone()?;
+        source.rewind()?;
+        self.stage(
+            Object {
+                kind: Kind::Whole,
+                hash,
+            },
+            guard,
+            |file| {
+                crate::content::verify_whole_stream(
+                    progress.body("Saving", source, size, size),
+                    file,
+                    hash,
+                    size,
+                    &|| Ok(()),
+                )
+            },
+        )
+    }
+
+    fn publish(
+        &self,
+        object: Object,
+        bytes: &[u8],
+        guard: Option<&dyn Lease>,
+        progress: &Upload<'_>,
+        raw_size: u64,
+    ) -> Result<bool> {
+        self.stage(object, guard, |file| {
+            let mut source = progress.body("Saving", bytes, bytes.len() as u64, raw_size);
+            io::copy(&mut source, file)?;
+            Ok(())
+        })
     }
 
     fn lock(&self) -> Result<Option<Box<dyn Lease + '_>>> {

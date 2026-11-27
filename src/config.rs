@@ -1,6 +1,6 @@
 use crate::{
     fsutil,
-    model::{CONFIG, beneath, fold, portable, reserved_project_path},
+    model::{CONFIG, FILE_LIMIT, FilePin, Hash, beneath, fold, portable, reserved_project_path},
 };
 use anyhow::{Context, Result, bail, ensure};
 use fastcdc::v2020;
@@ -29,6 +29,8 @@ pub struct Config {
     pub chunking: Chunking,
     #[serde(default)]
     pub compression: Compression,
+    #[serde(default)]
+    pub whole_file_extensions: Vec<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -214,6 +216,22 @@ pub fn url_path(base: &Url, parts: impl IntoIterator<Item = impl AsRef<str>>) ->
 }
 
 impl Config {
+    pub fn pin(&self, path: &str, hash: Hash, size: u64) -> FilePin {
+        if let Some((_, extension)) = path
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.rsplit_once('.'))
+            && size <= FILE_LIMIT
+            && self
+                .whole_file_extensions
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(extension))
+        {
+            return FilePin::Whole { hash, size };
+        }
+        FilePin::Chunked(hash)
+    }
+
     pub fn parse(bytes: &[u8], allow_http: bool) -> Result<Self> {
         ensure!(
             bytes.len() <= CONFIG_LIMIT,
@@ -243,6 +261,14 @@ impl Config {
     }
 
     fn validate(&mut self, allow_http: bool) -> Result<()> {
+        for extension in &self.whole_file_extensions {
+            ensure!(
+                !extension.is_empty()
+                    && extension.len() <= 32
+                    && extension.bytes().all(|byte| byte.is_ascii_alphanumeric()),
+                "invalid whole-file extension {extension:?}; use letters and digits without a dot"
+            );
+        }
         ensure!(
             self.version == 1,
             "unsupported config version {}",

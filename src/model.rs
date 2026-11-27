@@ -144,6 +144,21 @@ pub fn beneath(path: &str, dir: &str) -> bool {
 }
 
 pub type Files = BTreeMap<String, Hash>;
+pub type Pins = BTreeMap<String, FilePin>;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum FilePin {
+    Chunked(Hash),
+    Whole { hash: Hash, size: u64 },
+}
+
+impl FilePin {
+    pub fn hash(self) -> Hash {
+        match self {
+            Self::Chunked(hash) | Self::Whole { hash, .. } => hash,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,7 +171,7 @@ struct Lock {
 struct Tree(BTreeMap<String, Node>);
 
 enum Node {
-    File(Hash),
+    File(FilePin),
     Dir(Tree),
 }
 
@@ -198,10 +213,25 @@ impl<'de> Deserialize<'de> for Node {
             }
 
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Node, E> {
-                let hex = v
-                    .strip_prefix("sha256:")
-                    .ok_or_else(|| E::custom("expected a sha256: digest"))?;
-                Ok(Node::File(Hash::parse(hex).map_err(E::custom)?))
+                let parse = || -> Result<FilePin> {
+                    if let Some(hex) = v.strip_prefix("sha256:") {
+                        return Ok(FilePin::Chunked(Hash::parse(hex)?));
+                    }
+                    let (hex, size) = v
+                        .strip_prefix("whole:sha256:")
+                        .and_then(|pin| pin.split_once(':'))
+                        .context("invalid file pin")?;
+                    let length: u64 = size.parse().context("invalid whole file size")?;
+                    ensure!(
+                        length <= FILE_LIMIT && length.to_string() == size,
+                        "invalid whole file size"
+                    );
+                    Ok(FilePin::Whole {
+                        hash: Hash::parse(hex)?,
+                        size: length,
+                    })
+                };
+                parse().map(Node::File).map_err(E::custom)
             }
 
             fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<Node, M::Error> {
@@ -224,13 +254,16 @@ impl Serialize for Node {
     fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Dir(tree) => tree.serialize(ser),
-            Self::File(digest) => ser.serialize_str(&digest.qualified()),
+            Self::File(FilePin::Chunked(hash)) => ser.serialize_str(&hash.qualified()),
+            Self::File(FilePin::Whole { hash, size }) => {
+                ser.serialize_str(&format!("whole:{}:{size}", hash.qualified()))
+            }
         }
     }
 }
 
 impl Tree {
-    fn flatten(self, parent: &str, depth: usize, files: &mut Files) -> Result<()> {
+    fn flatten(self, parent: &str, depth: usize, files: &mut Pins) -> Result<()> {
         ensure!(depth < MAX_DEPTH, "lockfile tree is too deep");
         for (name, node) in self.0 {
             let path = if parent.is_empty() {
@@ -256,19 +289,19 @@ impl Tree {
         Ok(())
     }
 
-    fn insert(&mut self, path: &str, hash: Hash) -> Result<()> {
+    fn insert(&mut self, path: &str, pin: FilePin) -> Result<()> {
         if let Some((name, suffix)) = path.split_once('/') {
             match self
                 .0
                 .entry(name.to_owned())
                 .or_insert_with(|| Node::Dir(Self::default()))
             {
-                Node::Dir(tree) => tree.insert(suffix, hash),
+                Node::Dir(tree) => tree.insert(suffix, pin),
                 Node::File(_) => bail!("file/directory conflict at {path:?}"),
             }
         } else {
             ensure!(
-                self.0.insert(path.to_owned(), Node::File(hash)).is_none(),
+                self.0.insert(path.to_owned(), Node::File(pin)).is_none(),
                 "file/directory conflict at {path:?}"
             );
             Ok(())
@@ -276,32 +309,50 @@ impl Tree {
     }
 }
 
-pub fn parse_lock(bytes: &[u8], roots: &[String]) -> Result<Files> {
+pub fn parse_lock(bytes: &[u8], roots: &[String]) -> Result<Pins> {
     let lock: Lock = serde_json::from_slice(bytes)
         .context("invalid kiste.lock; resolve any VCS conflict before continuing")?;
     ensure!(
-        lock.version == 1,
+        matches!(lock.version, 1 | 2),
         "unsupported lockfile version {}",
         lock.version
     );
-    let mut files = Files::new();
+    let mut files = Pins::new();
     lock.tree.flatten("", 0, &mut files)?;
-    for path in files.keys() {
+    ensure!(
+        lock.version == 2 || !has_whole_files(&files),
+        "whole-file entries require lockfile version 2"
+    );
+    let mut whole_sizes = BTreeMap::new();
+    for (path, pin) in &files {
         ensure!(
             roots.iter().any(|root| beneath(path, root)),
             "locked file {path:?} is outside managed roots"
         );
+        if let FilePin::Whole { hash, size } = *pin {
+            ensure!(
+                *whole_sizes.entry(hash).or_insert(size) == size,
+                "conflicting sizes for whole file {hash}"
+            );
+        }
     }
     Ok(files)
 }
 
-pub fn lock_bytes(files: &Files, roots: &[String]) -> Result<Vec<u8>> {
+fn has_whole_files(files: &Pins) -> bool {
+    files
+        .values()
+        .any(|pin| matches!(pin, FilePin::Whole { .. }))
+}
+
+pub fn lock_bytes(files: &Pins, roots: &[String]) -> Result<Vec<u8>> {
     let mut tree = Tree::default();
     for (path, hash) in files {
         portable(path)?;
         tree.insert(path, *hash)?;
     }
-    let mut raw = serde_json::to_vec_pretty(&Lock { version: 1, tree })?;
+    let version = if has_whole_files(files) { 2 } else { 1 };
+    let mut raw = serde_json::to_vec_pretty(&Lock { version, tree })?;
     raw.write_all(b"\n")?;
     ensure!(raw.len() <= LOCK_LIMIT, "lockfile exceeds supported size");
     parse_lock(&raw, roots)?;

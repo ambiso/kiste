@@ -94,6 +94,7 @@ pub fn materialize<'a>(
     parent: &'a Dir,
     mut source: File,
     sharing: Option<(&Worktrees, Hash)>,
+    whole: Option<(&Path, Hash)>,
 ) -> Result<StagedFile<'a>> {
     let temp = StagedFile::new(parent)?;
     if reflink_copy::reflink_file(&source, &temp.file).is_ok() {
@@ -102,6 +103,12 @@ pub fn materialize<'a>(
     // An unsuccessful clone can leave partial extents or change file attributes.
     drop(temp);
     #[cfg(windows)]
+    if let Some((path, hash)) = whole
+        && let Ok(link) = windows::link_whole(parent, path, hash)
+    {
+        return Ok(link);
+    }
+    #[cfg(windows)]
     if let Some((worktrees, hash)) = sharing
         && let Some(common) = &worktrees.common
         && let Ok(link) = windows::link(common, parent, &mut source, hash)
@@ -109,7 +116,7 @@ pub fn materialize<'a>(
         return Ok(link);
     }
     #[cfg(not(windows))]
-    let _ = sharing;
+    let _ = (sharing, whole);
     let mut temp = StagedFile::new(parent)?;
     source.rewind()?;
     io::copy(&mut source, &mut temp.file)?;
@@ -117,7 +124,7 @@ pub fn materialize<'a>(
 }
 
 #[cfg(windows)]
-pub use windows::prune;
+pub use windows::{protect_whole, prune};
 
 #[cfg(windows)]
 mod windows {
@@ -146,7 +153,7 @@ mod windows {
         ProjectDir::open(path).ok()
     }
 
-    fn protect(temp: &StagedFile<'_>) -> Result<()> {
+    pub fn protect_whole(temp: &StagedFile<'_>) -> Result<()> {
         let mut handle = temp.open_for_acl()?;
         let object = SeObjectType::SE_FILE_OBJECT;
         let info = SecurityInformation::Dacl;
@@ -171,6 +178,20 @@ mod windows {
             None,
         )?;
         Ok(())
+    }
+
+    pub fn link_whole<'a>(parent: &'a Dir, path: &Path, hash: Hash) -> Result<StagedFile<'a>> {
+        let cache = ProjectDir::open(path.parent().context("missing whole-file cache parent")?)?;
+        let directory = cache
+            .directory("", false)?
+            .context("open whole-file cache directory")?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("invalid object name")?;
+        let link = StagedFile::link(parent, &directory, name)?;
+        verify(&link.file, hash)?;
+        Ok(link)
     }
 
     fn is_protected(file: &File) -> Result<bool> {
@@ -228,7 +249,7 @@ mod windows {
             let mut temp = StagedFile::new(&pool)?;
             source.rewind()?;
             io::copy(source, &mut temp.file)?;
-            protect(&temp)?;
+            protect_whole(&temp)?;
             match temp.persist(&key, false) {
                 Ok(()) => {}
                 Err(error)

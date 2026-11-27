@@ -1,8 +1,8 @@
 use crate::{
     config::{CONFIG_LIMIT, Config},
-    content::verify_remote,
+    content::{verify_remote, verify_remote_whole},
     fsutil,
-    model::{CONFIG, Hash, LOCK_LIMIT, LOCKFILE, parse_lock},
+    model::{CONFIG, FilePin, Hash, LOCK_LIMIT, LOCKFILE, parse_lock},
     storage::{Interrupted, Kind, Lease, Listed, Object, Store, dav, local::Local},
     workspace::Workspace,
 };
@@ -41,7 +41,7 @@ struct Roots {
     git_commits_scanned: usize,
     distinct_lockfiles: usize,
     #[serde(skip)]
-    files: BTreeSet<Hash>,
+    files: BTreeSet<FilePin>,
 }
 
 #[derive(Serialize)]
@@ -282,7 +282,23 @@ fn plan(
         "duplicate canonical object in GC listing"
     );
     let listed: BTreeSet<_> = inventory.iter().map(|item| item.object).collect();
-    let mut retained_files = roots.files.clone();
+    let mut retained_files = BTreeSet::new();
+    let mut retained_whole = BTreeSet::new();
+    for &pin in &roots.files {
+        match pin {
+            FilePin::Chunked(hash) => {
+                retained_files.insert(hash);
+            }
+            FilePin::Whole { hash, size } => {
+                ensure!(
+                    listed.contains(&Object::for_pin(pin)),
+                    "retained whole file {hash} missing from the object listing"
+                );
+                verify_remote_whole(store, hash, size, tick)?;
+                retained_whole.insert(hash);
+            }
+        }
+    }
     let mut retained_chunks = BTreeSet::new();
     for item in &inventory {
         if item.object.kind == Kind::File
@@ -319,6 +335,7 @@ fn plan(
         let retained = match item.object.kind {
             Kind::File => retained_files.contains(&item.object.hash),
             Kind::Chunk => retained_chunks.contains(&item.object.hash),
+            Kind::Whole => retained_whole.contains(&item.object.hash),
         };
         if !retained && item.modified < cutoff {
             reclaimable_bytes = reclaimable_bytes
@@ -332,7 +349,7 @@ fn plan(
         storage: workspace.effective_storage.identity().replace('\0', " / "),
         roots,
         cutoff_unix_seconds: cutoff.duration_since(SystemTime::UNIX_EPOCH)?.as_secs(),
-        retained_files: retained_files.len(),
+        retained_files: retained_files.len() + retained_whole.len(),
         retained_chunks: retained_chunks.len(),
         reclaimable_bytes,
         candidates,
