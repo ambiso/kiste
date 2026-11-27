@@ -28,3 +28,27 @@ jobs:
           name: kiste-windows-2025-x86_64
           path: result-ci/windows/
           if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: ci
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@2126ae7fc54c9df00dd18f7f18754393182c73cd # v31.9.1
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: kiste-ubuntu-24.04-x86_64
+          path: release-inputs/linux
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: kiste-windows-2025-x86_64
+          path: release-inputs/windows
+      - name: Publish checked binaries
+        run: nix develop --command bash nix/publish-release.sh release-inputs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

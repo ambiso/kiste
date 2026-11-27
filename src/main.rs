@@ -11,6 +11,7 @@ mod project_fs;
 mod state;
 mod storage;
 mod transfers;
+mod update;
 mod workspace;
 mod worktrees;
 
@@ -85,6 +86,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Check for or install a newer Kiste release.
+    Update {
+        #[arg(long, help = "Report whether a newer release is available")]
+        check: bool,
+    },
     /// Create kiste.ncl and an empty kiste.lock.
     Init(Init),
     /// Save credentials for the configured storage.
@@ -405,6 +411,10 @@ fn remote<'a>(
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if let Action::Update { check } = &cli.command {
+        ensure!(!cli.offline, "checking for updates requires network access");
+        return update::run(*check, cli.quiet);
+    }
     let cwd = env::current_dir()?.canonicalize()?;
     if let Action::Init(options) = &cli.command {
         return init(&cwd, &cli, options);
@@ -443,6 +453,7 @@ fn run(cli: Cli) -> Result<()> {
     let cell = OnceCell::new();
     let remote = || remote(&cell, &effective, &cli, &root, &trust_path);
     match &cli.command {
+        Action::Update { .. } => unreachable!("handled update before loading the workspace"),
         Action::Init(_) => unreachable!("handled init before loading the workspace"),
         Action::Login => {
             ensure!(!cli.offline, "login requires storage access");

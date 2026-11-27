@@ -63,7 +63,7 @@
       devShells = eachSystem (system:
         let pkgs = pkgsFor system; in {
           default = pkgs.mkShell {
-            packages = with pkgs; [ cargo cargo-audit cargo-deny crate2nix rustc rustfmt clippy git jujutsu ];
+            packages = with pkgs; [ cargo cargo-audit cargo-deny crate2nix rustc rustfmt clippy gh git jujutsu ];
           };
         });
       checks = eachSystem (system:

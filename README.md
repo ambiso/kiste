@@ -6,6 +6,18 @@ Kiste stores large project assets in Nextcloud, a WebDAV collection, or a separa
 
 `kiste add` records assets in the local cache and updates the lockfile. `kiste push` publishes the locked content to storage. SHA-256 addresses the original bytes, and FastCDC splits files into chunks. Kiste uses zstd by default and stores a chunk raw when compression would increase its size. `kiste sync` restores verified files from the local cache or configured storage and preserves edits you have yet to record.
 
+## Install on Windows
+
+Once the first stable release is published, paste this single line into PowerShell on x86-64 Windows.
+
+```powershell
+irm https://github.com/ambiso/kiste/releases/latest/download/install-kiste.ps1 | iex
+```
+
+This runs the PowerShell installer from the latest stable GitHub release. It verifies `kiste.exe` against the GitHub release digest, puts it in `%LOCALAPPDATA%\Kiste\bin`, and adds the directory to your user PATH. Run `kiste sync` from an existing project checkout. [Installer source](scripts/install-kiste.ps1) · [Kiste releases](https://github.com/ambiso/kiste/releases)
+
+`kiste update` checks for a newer stable release and updates portable x86-64 Windows and Linux installations. Use `kiste update --check` to see whether an update is available. For Kiste installed with Nix, use `nix profile upgrade kiste`.
+
 ## Start a project
 
 Create a shared folder in Nextcloud, then run these commands in the project.
@@ -66,6 +78,8 @@ nix develop --command crate2nix generate -f Cargo.toml \
 Run `nix develop --command cargo deny --locked check` and `nix develop --command cargo audit --file Cargo.lock --deny unsound` to check dependencies. CI runs both checks.
 
 On x86-64 Linux, run `nix develop --command bash nix/ci.sh` to reproduce CI. It checks formatting, runs Clippy, audits dependencies, and runs the Linux test suite. It builds a static Linux binary and cross-builds a Windows binary with a smoke test under Wine. Both artifacts include SHA-256 checksums and are available locally under `result-ci`.
+
+Pushing a stable tag matching `Cargo.toml`, such as `v0.1.0`, publishes the tested binaries and Windows installer to GitHub Releases after CI passes.
 
 ## AI assistance
 
