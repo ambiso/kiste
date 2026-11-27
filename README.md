@@ -65,7 +65,7 @@ nix develop --command crate2nix generate -f Cargo.toml \
 
 Run `nix develop --command cargo deny --locked check` and `nix develop --command cargo audit --file Cargo.lock --deny unsound` to check dependencies. CI runs both checks.
 
-Windows and Linux CI build portable binaries and generate SHA-256 checksums as workflow artifacts. Public package naming and release signing remain owner decisions.
+On x86-64 Linux, run `nix develop --command bash nix/ci.sh` to reproduce CI. It checks formatting, runs Clippy, audits dependencies, and runs the Linux test suite. It builds a static Linux binary and cross-builds a Windows binary with a smoke test under Wine. Both artifacts include SHA-256 checksums and are available locally under `result-ci`.
 
 ## AI assistance
 

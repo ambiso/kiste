@@ -1,6 +1,6 @@
 # Windows and project launchers
 
-Build or obtain an x86-64 Windows MSVC release executable. The Windows build uses the static MSVC CRT. On Windows, Kiste uses Credential Manager and per-user application directories. A portable binary can run by absolute path with no installer, administrator privileges, Rust toolchain, or global PATH changes.
+CI cross-builds a portable x86-64 Windows executable with Nix. On Windows, Kiste uses Credential Manager and per-user application directories. The portable binary can run by absolute path with no installer, administrator privileges, Rust toolchain, or global PATH changes.
 
 Worktrees using the same store share downloaded objects. On a volume that supports block cloning, such as ReFS, Kiste tries to share blocks between verified files while keeping each file writable. When cloning is unavailable, Kiste uses write-protected hard links for assets it materializes into Git worktrees on the same NTFS volume as the repository metadata. Worktrees on other volumes can fall back to writable copies. [Windows block cloning](https://learn.microsoft.com/en-us/windows/win32/fileio/block-cloning), [Windows hard links](https://learn.microsoft.com/en-us/windows/win32/fileio/hard-links-and-junctions)
 

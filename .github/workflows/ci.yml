@@ -9,57 +9,22 @@ permissions:
   contents: read
 
 jobs:
-  dependencies:
+  ci:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - name: Install dependency audit tools
-        run: |
-          rustup override set 1.98.1
-          cargo install --locked --version 0.21.0 cargo-deny
-          cargo install --locked --version 0.22.2 cargo-audit
-      - name: Run Cargo Deny
-        run: cargo deny --locked check
-      - name: Run Cargo Audit
-        if: success() || failure()
-        run: cargo audit --file Cargo.lock --deny unsound
-
-  native:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Select Rust
-        run: rustup override set 1.91.0
-      - name: Check formatting
-        run: cargo fmt --check
-      - name: Lint
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Test
-        run: cargo test --locked
-      - name: Build release binary
-        run: cargo build --release --locked
-      - name: Package Linux binary
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          mkdir artifacts
-          cp target/release/kiste LICENSE artifacts/
-          cd artifacts
-          sha256sum kiste > SHA256SUMS
-      - name: Package Windows binary
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory artifacts
-          Copy-Item target/release/kiste.exe, LICENSE artifacts/
-          $hash = (Get-FileHash artifacts/kiste.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  kiste.exe" | Set-Content -Encoding ascii artifacts/SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
-          name: kiste-${{ matrix.os }}-x86_64
-          path: artifacts/
+          persist-credentials: false
+      - uses: cachix/install-nix-action@2126ae7fc54c9df00dd18f7f18754393182c73cd # v31.9.1
+      - name: Check and build with Nix
+        run: nix develop --command bash nix/ci.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kiste-ubuntu-24.04-x86_64
+          path: result-ci/linux/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kiste-windows-2025-x86_64
+          path: result-ci/windows/
           if-no-files-found: error
