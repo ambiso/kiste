@@ -67,6 +67,10 @@ Run `nix develop --command cargo deny --locked check` and `nix develop --command
 
 Windows and Linux CI build portable binaries and generate SHA-256 checksums as workflow artifacts. Public package naming and release signing remain owner decisions.
 
+## AI assistance
+
+Most of Kiste’s code and documentation was written with AI assistance. The automated tests cover local workflows and simulate WebDAV servers. Server locking and Windows filesystem behavior also depend on your deployment. [Tests](tests) · [WebDAV locking](docs/nextcloud.md#remote-garbage-collection) · [Windows worktree behavior](docs/windows.md)
+
 ## License
 
 Kiste is licensed under the European Union Public Licence 1.2. [EUPL-1.2](LICENSE)
