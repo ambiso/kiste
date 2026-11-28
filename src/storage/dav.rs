@@ -1359,19 +1359,29 @@ impl Store for Dav {
                 .etag
                 .clone()
                 .context("locked object has no strong ETag")?;
-            guard.check()?;
-            lock.check()?;
             let (_, token) = lock.condition().context("missing object lock token")?;
             condition = Some(format!(
                 "<{guard_url}> (<{guard_token}>) <{url}> (<{token}>)"
             ));
             object_lease = Some(lock);
         }
-        let mut request = self.request("DELETE", &url).header(header::IF_MATCH, etag);
-        if let Some(condition) = condition {
-            request = request.header("If", condition);
-        }
-        let res = Self::send(request, "delete unreferenced object")?;
+        let request = || {
+            let mut req = self.request("DELETE", &url).header(header::IF_MATCH, &etag);
+            if let Some(condition) = &condition {
+                req = req.header("If", condition);
+            }
+            if let Some((guard, lock)) = guard.zip(object_lease.as_ref()) {
+                guard.check()?;
+                lock.check()?;
+            }
+            Ok(req)
+        };
+        let action = "delete unreferenced object";
+        let res = if object_lease.is_some() {
+            Self::send_with_lock_retry(request, action)?
+        } else {
+            Self::send(request()?, action)?
+        };
         match res.status() {
             StatusCode::NO_CONTENT | StatusCode::OK => {
                 if let Some(lock) = object_lease {

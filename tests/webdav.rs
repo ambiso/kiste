@@ -46,6 +46,7 @@ struct ServerState {
     sequence: usize,
     locking: Locking,
     drop_delete_response: bool,
+    reject_delete_once: bool,
     corrupt_listing: bool,
     reject_chunk_get: bool,
     truncate_get: Option<(String, usize)>,
@@ -393,6 +394,9 @@ impl ServerState {
                         self.insert(&format!("{root}/objects/kiste-v1/{STAMP}"), Some(stamp));
                         return Some(status(412));
                     }
+                    if std::mem::take(&mut self.reject_delete_once) {
+                        return Some(status(423));
+                    }
                     self.guarded_deletes += 1;
                 }
                 self.nodes.remove(target);
@@ -421,6 +425,7 @@ impl Server {
             sequence: 0,
             locking,
             drop_delete_response: false,
+            reject_delete_once: false,
             corrupt_listing: false,
             reject_chunk_get: false,
             truncate_get: None,
@@ -693,6 +698,27 @@ fn abandoned_delete_response_reacquires_locks_and_replans() {
             .count(),
         1
     );
+}
+
+#[test]
+fn gc_retries_a_busy_delete_with_both_server_locks() {
+    let fixture = Fixture::new(Locking::Real);
+    fixture.add_and_remove_orphan();
+    fixture.server.state.lock().unwrap().reject_delete_once = true;
+
+    let result = fixture.gc(&[]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("waiting for a WebDAV resource lock"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("fresh lock and mark phase"), "{stderr}");
+
+    let state = fixture.server.state.lock().unwrap();
+    assert_eq!(state.successful_deletes.len(), 2);
+    assert_eq!(state.guarded_deletes, 2);
+    assert!(state.nodes.values().all(|node| node.token.is_none()));
 }
 
 #[test]

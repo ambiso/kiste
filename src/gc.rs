@@ -456,6 +456,9 @@ pub fn remote(store: &dyn Store, workspace: &Workspace, options: Options<'_>) ->
                         tick()?;
                         store.delete(item, lease.as_deref())?;
                         deleted += 1;
+                        // A later interruption gets its own budget once sweeping has resumed.
+                        recovering = None;
+                        delay = Duration::from_secs(1);
                     }
                 }
                 Ok(())
