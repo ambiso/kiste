@@ -339,6 +339,38 @@ fn verify_file(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub enum ExistingChecks<'a> {
+    Download,
+    StorageHash(Option<&'a dyn Lease>),
+    Presence,
+}
+
+fn read_remote_chunk(
+    store: &dyn Store,
+    chunk: &Chunk,
+    cache: Option<&Cache>,
+    progress: Option<&Upload<'_>>,
+    checks: ExistingChecks<'_>,
+) -> Result<Option<Vec<u8>>> {
+    let key = object(Kind::Chunk, chunk.sha256);
+    // The object key hashes decoded bytes. A server checksum hashes the entire encoded blob,
+    // so compare with a known encoding and decode it as usual to check the raw chunk hash.
+    if let ExistingChecks::StorageHash(guard) = checks
+        && let Some(cache) = cache
+        && let Some(bytes) = cache.get(key)?
+        && store.sha256(key, guard)? == Some(Hash::bytes(&bytes))
+    {
+        return Ok(Some(bytes));
+    }
+    match progress {
+        Some(progress) => {
+            store.download_chunk(chunk.sha256, &progress.read_chunk(chunk.size as u64))
+        }
+        None => store.get(key),
+    }
+}
+
 pub fn verify_remote(
     store: &dyn Store,
     hash: Hash,
@@ -346,6 +378,7 @@ pub fn verify_remote(
     cache: Option<&Cache>,
     tick: &dyn Fn() -> Result<()>,
     progress: Option<&Upload<'_>>,
+    checks: ExistingChecks<'_>,
 ) -> Result<Descriptor> {
     tick()?;
     let key = object(Kind::File, hash);
@@ -366,15 +399,11 @@ pub fn verify_remote(
         |chunk| {
             tick()?;
             let key = object(Kind::Chunk, chunk.sha256);
-            let bytes = if let Some(progress) = progress {
-                let bytes =
-                    store.download_chunk(chunk.sha256, &progress.read_chunk(chunk.size as u64))?;
+            let bytes = read_remote_chunk(store, chunk, cache, progress, checks)?
+                .with_context(|| format!("missing remote chunk {}", chunk.sha256))?;
+            if let Some(progress) = progress {
                 progress.phase("Verifying");
-                bytes
-            } else {
-                store.get(key)?
             }
-            .with_context(|| format!("missing remote chunk {}", chunk.sha256))?;
             let data = decode_chunk(&bytes, chunk)?;
             if let Some(cache) = cache {
                 cache.save(key, &bytes)?;
@@ -610,13 +639,21 @@ fn store_chunk(
     cache: &Cache,
     lease: Option<&dyn Lease>,
     progress: &Upload<'_>,
+    checks: ExistingChecks<'_>,
     encoded: impl FnOnce() -> Result<Vec<u8>>,
 ) -> Result<Vec<u8>> {
     let key = object(Kind::Chunk, chunk.sha256);
-    let existing = match store {
-        Some(store) => {
-            store.download_chunk(chunk.sha256, &progress.read_chunk(chunk.size as u64))?
+    if let (Some(store), ExistingChecks::Presence) = (store, checks) {
+        let bytes = encoded()?;
+        let decoded = decode_chunk(&bytes, chunk)?;
+        if store.object_size(key)?.is_none() {
+            store.publish(key, &bytes, lease, progress, chunk.size as u64)?;
         }
+        progress.complete_chunk(chunk.size as u64);
+        return Ok(decoded);
+    }
+    let existing = match store {
+        Some(store) => read_remote_chunk(store, chunk, Some(cache), Some(progress), checks)?,
         None => cache.get(key)?,
     };
     let (bytes, decoded) = if let Some(bytes) = existing {
@@ -658,7 +695,15 @@ fn store_descriptor(
         && !store.publish(key, encoded, lease, progress, 0)?
     {
         progress.phase("Verifying");
-        verify_remote(store, hash, None, Some(cache), tick, None)?;
+        verify_remote(
+            store,
+            hash,
+            None,
+            Some(cache),
+            tick,
+            None,
+            ExistingChecks::Download,
+        )?;
         return Ok(());
     }
     cache.save(key, encoded)
@@ -718,6 +763,7 @@ pub fn save_file(
                 Some(cache),
                 &tick,
                 Some(progress),
+                ExistingChecks::Download,
             )?;
             return Ok(());
         }
@@ -758,9 +804,15 @@ pub fn save_file(
             sha256: Hash::bytes(&piece.data),
             size: piece.data.len(),
         };
-        store_chunk(&chunk, store, cache, lease, progress, || {
-            encode_chunk(&piece.data, compression)
-        })?;
+        store_chunk(
+            &chunk,
+            store,
+            cache,
+            lease,
+            progress,
+            ExistingChecks::Download,
+            || encode_chunk(&piece.data, compression),
+        )?;
         descriptor.chunks.push(chunk);
     }
     ensure!(
@@ -785,10 +837,26 @@ pub fn verify_published_file(
     cache: &Cache,
     tick: &dyn Fn() -> Result<()>,
     push: &PushProgress,
+    checks: ExistingChecks<'_>,
 ) -> Result<bool> {
     tick()?;
     if let FilePin::Whole { hash, size } = pin {
+        let key = Object::for_pin(pin);
+        if matches!(checks, ExistingChecks::Presence) {
+            return Ok(store.object_size(key)?.is_some());
+        }
         let progress = push.start_file(path, size);
+        if let ExistingChecks::StorageHash(guard) = checks {
+            progress.phase("Checking SHA-256");
+            if let Some(actual) = store.sha256(key, guard)? {
+                tick()?;
+                ensure!(
+                    actual == hash && store.object_size(key)? == Some(size),
+                    "SHA-256 or size mismatch for whole file {hash}"
+                );
+                return Ok(true);
+            }
+        }
         let download = progress.read_chunk(size);
         let verified = read_remote_whole(store, hash, size, tick, Some(&download), |source| {
             verify_whole_stream(source, io::sink(), hash, size, tick)
@@ -800,7 +868,21 @@ pub fn verify_published_file(
     let Some(existing) = store.get(key)? else {
         return Ok(false);
     };
-    let progress = push.start_file(path, Descriptor::parse(&existing)?.size);
+    let descriptor = Descriptor::parse(&existing)?;
+    let progress = push.start_file(path, descriptor.size);
+    if matches!(checks, ExistingChecks::Presence) {
+        for chunk in &descriptor.chunks {
+            tick()?;
+            ensure!(
+                store
+                    .object_size(object(Kind::Chunk, chunk.sha256))?
+                    .is_some(),
+                "missing remote chunk {}",
+                chunk.sha256
+            );
+        }
+        return Ok(true);
+    }
     progress.phase("Verifying");
     verify_remote(
         store,
@@ -809,18 +891,19 @@ pub fn verify_published_file(
         Some(cache),
         tick,
         Some(&progress),
+        checks,
     )?;
     Ok(true)
 }
 
 pub fn push_file(
-    pin: FilePin,
-    path: &str,
+    (path, pin): (&str, FilePin),
     store: &dyn Store,
     cache: &Cache,
     lease: Option<&dyn Lease>,
     tick: &dyn Fn() -> Result<()>,
     push: &PushProgress,
+    checks: ExistingChecks<'_>,
 ) -> Result<()> {
     tick()?;
     if let FilePin::Whole { hash, size } = pin {
@@ -844,7 +927,7 @@ pub fn push_file(
         |chunk| {
             tick()?;
             progress.phase("Checking");
-            store_chunk(chunk, Some(store), cache, lease, &progress, || {
+            store_chunk(chunk, Some(store), cache, lease, &progress, checks, || {
                 cache.require(object(Kind::Chunk, chunk.sha256))
             })
         },

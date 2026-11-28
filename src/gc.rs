@@ -1,6 +1,6 @@
 use crate::{
     config::{CONFIG_LIMIT, Config},
-    content::{verify_remote, verify_remote_whole},
+    content::{ExistingChecks, verify_remote, verify_remote_whole},
     fsutil,
     model::{CONFIG, FilePin, Hash, LOCK_LIMIT, LOCKFILE, parse_lock},
     storage::{Interrupted, Kind, Lease, Listed, Object, Store, dav, local::Local},
@@ -316,7 +316,15 @@ fn plan(
             }),
             "retained file descriptor {hash} missing from the object listing"
         );
-        let descriptor = verify_remote(store, *hash, None, None, tick, None)?;
+        let descriptor = verify_remote(
+            store,
+            *hash,
+            None,
+            None,
+            tick,
+            None,
+            ExistingChecks::Download,
+        )?;
         for chunk in descriptor.chunks {
             ensure!(
                 listed.contains(&Object {

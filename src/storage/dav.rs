@@ -55,6 +55,7 @@ pub struct Dav {
     file_id: Option<String>,
     collections: Mutex<BTreeSet<String>>,
     enrollment: Mutex<Option<StreamingClient>>,
+    checksum_update: Mutex<Option<bool>>,
 }
 
 #[derive(Clone)]
@@ -166,6 +167,7 @@ impl Dav {
             file_id: None,
             collections: Mutex::new(BTreeSet::new()),
             enrollment: Mutex::new(None),
+            checksum_update: Mutex::new(None),
         }
     }
 
@@ -575,6 +577,32 @@ impl Dav {
         self.list_properties(url, children, PROPERTIES)
     }
 
+    fn supports_checksum_update(&self) -> bool {
+        let mut cached = self
+            .checksum_update
+            .lock()
+            .expect("checksum capability lock");
+        if let Some(supported) = *cached {
+            return supported;
+        }
+        // OPTIONS is optional for reaching the fast path. A GET can still verify the object.
+        let supported = match Self::send(
+            self.request("OPTIONS", &self.base),
+            "check WebDAV capabilities",
+        ) {
+            Ok(response) if response.status().is_success() => response
+                .headers()
+                .get_all("DAV")
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .flat_map(|value| value.split(','))
+                .any(|feature| feature.trim() == "nextcloud-checksum-update"),
+            _ => false,
+        };
+        *cached = Some(supported);
+        supported
+    }
+
     fn list_properties(
         &self,
         url: &Url,
@@ -967,6 +995,66 @@ impl Store for Dav {
             CHUNK_LIMIT + 1,
             Some(download),
         )
+    }
+
+    fn object_size(&self, object: Object) -> Result<Option<u64>> {
+        let url = url_path(&self.base, object.segments());
+        let Some(entry) = self
+            .list_properties(&url, false, SIZE_PROPERTIES)?
+            .and_then(|mut entries| entries.pop())
+        else {
+            return Ok(None);
+        };
+        ensure!(
+            !entry.collection,
+            "stored object {} is a DAV collection",
+            object.hash
+        );
+        Ok(Some(entry.size.with_context(|| {
+            format!("missing length for stored object {}", object.hash)
+        })?))
+    }
+
+    fn sha256(&self, object: Object, guard: Option<&dyn Lease>) -> Result<Option<Hash>> {
+        if !self.supports_checksum_update() {
+            return Ok(None);
+        }
+        let url = url_path(&self.base, object.segments());
+        let mut request = self
+            .request("PATCH", &url)
+            .header("X-Recalculate-Hash", "sha256");
+        if let Some(guard) = guard {
+            guard.check()?;
+            if let Some((resource, token)) = guard.condition() {
+                request = request.header("If", format!("<{resource}> (<{token}>)"));
+            }
+        }
+        let action = "calculate WebDAV SHA-256";
+        let response = match Self::send(request, action) {
+            Ok(response) => response,
+            Err(error) if error.is::<Interrupted>() => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        match response.status() {
+            StatusCode::NO_CONTENT => {
+                let Some(value) = response.headers().get("OC-Checksum") else {
+                    return Ok(None);
+                };
+                let (algorithm, digest) = value
+                    .to_str()?
+                    .split_once(':')
+                    .context("malformed WebDAV checksum")?;
+                if algorithm.eq_ignore_ascii_case("sha256") {
+                    return Hash::parse(digest).map(Some);
+                }
+                Ok(None)
+            }
+            StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED => Ok(None),
+            status => Err(Self::failure(action, status)),
+        }
     }
 
     fn object_sizes(&self, kind: Kind, hashes: &[Hash]) -> Result<BTreeMap<Hash, u64>> {

@@ -1,8 +1,8 @@
 use crate::{
     config::{CONFIG_LIMIT, Config, Storage},
     content::{
-        Content, push_file, save_file, snapshot, snapshot_stream, verify_published_file,
-        verify_remote, verify_remote_whole,
+        Content, ExistingChecks, push_file, save_file, snapshot, snapshot_stream,
+        verify_published_file, verify_remote, verify_remote_whole,
     },
     model::{
         CONFIG, FilePin, Files, Hash, LOCK_LIMIT, LOCKFILE, Pins, beneath, component, fold,
@@ -347,6 +347,7 @@ impl Workspace {
         &self,
         remote: &dyn Store,
         jobs: u8,
+        skip_verify_existing: bool,
         interrupted: &AtomicBool,
         progress: &PushProgress,
     ) -> Result<()> {
@@ -359,6 +360,11 @@ impl Workspace {
         progress.phase("Acquiring storage lock");
         let lease = remote.lock()?;
         let guard = lease.as_deref();
+        let checks = if skip_verify_existing {
+            ExistingChecks::Presence
+        } else {
+            ExistingChecks::StorageHash(guard)
+        };
         let cache = &self.state.cache;
         let result = (|| {
             check_active()?;
@@ -388,10 +394,10 @@ impl Workspace {
                         ensure!(!cancelled.load(Ordering::Relaxed), "push cancelled");
                         check_lease()
                     };
-                    if !verify_published_file(hash, path, remote, cache, &check, progress)
+                    if !verify_published_file(hash, path, remote, cache, &check, progress, checks)
                         .with_context(|| format!("verify locked asset {path:?} in storage"))?
                     {
-                        push_file(hash, path, remote, cache, guard, &check, progress)
+                        push_file((path, hash), remote, cache, guard, &check, progress, checks)
                             .with_context(|| format!("push locked asset {path:?}"))?;
                     }
                     Ok(hash)
@@ -972,6 +978,7 @@ impl Workspace {
                             Some(&self.state.cache),
                             &|| Ok(()),
                             None,
+                            ExistingChecks::Download,
                         )?;
                     }
                     FilePin::Whole { size, .. } => {

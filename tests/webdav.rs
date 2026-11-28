@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
@@ -49,6 +50,9 @@ struct ServerState {
     reject_delete_once: bool,
     corrupt_listing: bool,
     reject_chunk_get: bool,
+    reject_whole_get: bool,
+    checksum_updates: bool,
+    checksum_requests: Vec<String>,
     truncate_get: Option<(String, usize)>,
     hold_first: Option<TransferProbe>,
     overlapping_transfers: bool,
@@ -237,7 +241,32 @@ impl ServerState {
             return Some(status(401));
         }
         let response = match request.method.as_str() {
+            "OPTIONS" if self.checksum_updates => (
+                200,
+                vec![("DAV", "1, 2, nextcloud-checksum-update".into())],
+                Vec::new(),
+            ),
+            "OPTIONS" => status(405),
+            "PATCH" if self.checksum_updates => {
+                assert_eq!(get("x-recalculate-hash"), "sha256");
+                let guard = &self.nodes[&format!("{root}/objects/kiste-v1/{GUARD}")];
+                assert!(get("if").contains(guard.token.as_ref().unwrap()));
+                self.checksum_requests.push(target.clone());
+                if let Some(data) = self.nodes.get(target).and_then(|node| node.data.as_ref()) {
+                    let checksum = hex::encode(Sha256::digest(data));
+                    (
+                        204,
+                        vec![("OC-Checksum", format!("SHA256:{checksum}"))],
+                        Vec::new(),
+                    )
+                } else {
+                    status(404)
+                }
+            }
             "GET" if self.reject_chunk_get && target.contains("/objects/kiste-v1/chunks/") => {
+                status(403)
+            }
+            "GET" if self.reject_whole_get && target.contains("/objects/kiste-v1/whole/") => {
                 status(403)
             }
             "GET" => {
@@ -428,6 +457,9 @@ impl Server {
             reject_delete_once: false,
             corrupt_listing: false,
             reject_chunk_get: false,
+            reject_whole_get: false,
+            checksum_updates: false,
+            checksum_requests: Vec::new(),
             truncate_get: None,
             hold_first: None,
             overlapping_transfers: false,
@@ -1100,6 +1132,87 @@ fn du_reports_unpublished_files_without_credentials() {
     );
     assert_eq!(output.stdout, fixture.ok(&["du", "--offline"]).stdout);
     assert!(String::from_utf8_lossy(&output.stdout).contains("Referenced files           11 B"));
+}
+
+#[test]
+fn push_uses_server_checksums_and_can_skip_existing_verification() {
+    let fixture = Fixture::new(Locking::Real);
+    let config = fixture.root.join("kiste.ncl");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        config,
+        text.replacen(
+            "version = 1,",
+            "version = 1, whole_file_extensions = [\"png\"],",
+            1,
+        ),
+    )
+    .unwrap();
+    let raw = b"existing chunk";
+    fs::write(fixture.root.join("assets/note"), raw).unwrap();
+    fs::write(fixture.root.join("assets/map.png"), b"good image").unwrap();
+    fixture.ok(&["add", "--to-remote", "assets"]);
+    {
+        let mut server = fixture.server.state.lock().unwrap();
+        server.checksum_updates = true;
+        server.reject_chunk_get = true;
+        server.reject_whole_get = true;
+    }
+
+    fixture.ok(&["push"]);
+    let chunk_path = {
+        let mut server = fixture.server.state.lock().unwrap();
+        assert_eq!(server.checksum_requests.len(), 2);
+        let chunk = server
+            .checksum_requests
+            .iter()
+            .find(|path| path.contains("/chunks/"))
+            .unwrap()
+            .clone();
+        let whole = server
+            .checksum_requests
+            .iter()
+            .find(|path| path.contains("/whole/"))
+            .unwrap()
+            .clone();
+        server.insert(&whole, Some(b"evil image".to_vec()));
+        chunk
+    };
+    let invalid = fixture.kiste(&["push"]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("SHA-256 or size mismatch"));
+    let before_skip = fixture.server.state.lock().unwrap().checksum_requests.len();
+
+    fs::write(fixture.root.join("assets/new"), b"new object").unwrap();
+    fixture.ok(&["add", "assets/new"]);
+    fixture.ok(&["push", "--skip-verify-existing"]);
+    {
+        let mut server = fixture.server.state.lock().unwrap();
+        assert_eq!(server.checksum_requests.len(), before_skip);
+        let whole = server
+            .checksum_requests
+            .iter()
+            .find(|path| path.contains("/whole/"))
+            .unwrap()
+            .clone();
+        server.insert(&whole, Some(b"good image".to_vec()));
+
+        // Another Kiste client can have stored the same raw chunk in a different encoding.
+        let mut reencoded = vec![1];
+        reencoded.extend(zstd::bulk::compress(raw, 3).unwrap());
+        server.insert(&chunk_path, Some(reencoded));
+        server.reject_chunk_get = false;
+        server.truncate_get = Some((chunk_path.clone(), 1));
+    }
+    fixture.ok(&["push"]);
+    {
+        let mut server = fixture.server.state.lock().unwrap();
+        assert_eq!(server.truncate_get, Some((chunk_path.clone(), 0)));
+        server.nodes.remove(&chunk_path);
+    }
+    let missing = fixture.kiste(&["push", "--skip-verify-existing"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("missing remote chunk"));
 }
 
 #[test]

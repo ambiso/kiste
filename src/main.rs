@@ -119,6 +119,11 @@ enum Action {
     Push {
         #[arg(short = 'j', long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=16), help = "Maximum number of files to verify or publish concurrently")]
         jobs: u8,
+        #[arg(
+            long,
+            help = "Check that existing objects are present without verifying their contents"
+        )]
+        skip_verify_existing: bool,
     },
     /// Record existing files from a WebDAV collection in kiste.lock.
     Enroll {
@@ -515,7 +520,10 @@ fn run(cli: Cli) -> Result<()> {
             cli.quiet,
         ),
         Action::Push { .. } if workspace.desired.is_empty() => Ok(()),
-        Action::Push { jobs } => {
+        Action::Push {
+            jobs,
+            skip_verify_existing,
+        } => {
             use std::sync::{
                 Arc,
                 atomic::{AtomicBool, Ordering},
@@ -530,15 +538,27 @@ fn run(cli: Cli) -> Result<()> {
             .context("install Ctrl-C handler")?;
             let progress = push_progress.expect("push progress");
             progress.phase("Connecting to storage");
-            let result =
-                remote().and_then(|remote| workspace.push(remote, *jobs, &interrupted, &progress));
+            let result = remote().and_then(|remote| {
+                workspace.push(
+                    remote,
+                    *jobs,
+                    *skip_verify_existing,
+                    &interrupted,
+                    &progress,
+                )
+            });
             drop(progress);
             if result.is_err() && interrupted.load(Ordering::Relaxed) {
                 return Err(PushInterrupted.into());
             }
             result?;
             if !cli.quiet {
-                eprintln!("Verified {} files in storage.", workspace.desired.len());
+                let action = if *skip_verify_existing {
+                    "Confirmed"
+                } else {
+                    "Verified"
+                };
+                eprintln!("{action} {} files in storage.", workspace.desired.len());
             }
             Ok(())
         }

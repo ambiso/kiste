@@ -107,6 +107,13 @@ pub trait Store: Sync {
 
     fn object_sizes(&self, kind: Kind, hashes: &[Hash]) -> Result<BTreeMap<Hash, u64>>;
 
+    fn object_size(&self, object: Object) -> Result<Option<u64>>;
+
+    /// Compute a fresh SHA-256 of the stored bytes when the backend supports it.
+    fn sha256(&self, _object: Object, _guard: Option<&dyn Lease>) -> Result<Option<Hash>> {
+        Ok(None)
+    }
+
     fn open_whole(&self, hash: Hash) -> Result<Option<Box<dyn Read>>>;
 
     fn publish_whole(

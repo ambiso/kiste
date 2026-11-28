@@ -151,13 +151,24 @@ impl Store for Local {
         hashes
             .iter()
             .map(|&hash| {
-                let path = self.path(Object { kind, hash });
-                let meta = fsutil::check_path(&path)?
+                let size = self
+                    .object_size(Object { kind, hash })?
                     .with_context(|| format!("missing stored object {hash}"))?;
-                ensure!(meta.is_file(), "stored object {hash} is not a regular file");
-                Ok((hash, meta.len()))
+                Ok((hash, size))
             })
             .collect()
+    }
+
+    fn object_size(&self, object: Object) -> Result<Option<u64>> {
+        let Some(meta) = fsutil::check_path(&self.path(object))? else {
+            return Ok(None);
+        };
+        ensure!(
+            meta.is_file(),
+            "stored object {} is not a regular file",
+            object.hash
+        );
+        Ok(Some(meta.len()))
     }
 
     fn open_whole(&self, hash: Hash) -> Result<Option<Box<dyn Read>>> {
