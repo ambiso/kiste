@@ -1022,22 +1022,24 @@ fn whole_files_share_raw_webdav_objects_and_survive_gc_and_restore() {
     fs::write(orphan, b"unreferenced whole object").unwrap();
     fixture.ok(&["add", "--to-remote", "assets/orphan.png"]);
     fixture.ok(&["rm", "assets/orphan.png"]);
-    {
+    let whole_path = {
         let mut server = fixture.server.state.lock().unwrap();
-        let (path, _) = server
+        let path = server
             .nodes
             .iter()
             .find(|(path, resource)| {
                 path.contains("/objects/kiste-v1/whole/")
                     && resource.data.as_deref() == Some(image.as_slice())
             })
-            .unwrap();
+            .unwrap()
+            .0
+            .clone();
         server.truncate_get = Some((path.clone(), 1));
-    }
+        path
+    };
     let preview = fixture.ok(&["gc", "--remote", "--root", "kiste.lock"]);
     assert!(
-        String::from_utf8_lossy(&preview.stderr)
-            .contains("retrying interrupted whole-file verification")
+        String::from_utf8_lossy(&preview.stderr).contains("retrying interrupted whole-file read")
     );
     assert!(
         fixture
@@ -1070,7 +1072,14 @@ fn whole_files_share_raw_webdav_objects_and_survive_gc_and_restore() {
     fixture.ok(&["gc", "--local", "--execute"]);
     fs::remove_file(&first).unwrap();
     fs::remove_file(&second).unwrap();
-    fixture.ok(&["sync", "--restore-missing"]);
+    fixture.server.state.lock().unwrap().truncate_get = Some((whole_path.clone(), 1));
+    let sync = fixture.ok(&["sync", "--restore-missing"]);
+    assert!(String::from_utf8_lossy(&sync.stderr).contains("retrying interrupted whole-file read"));
+    assert_eq!(fs::read(&first).unwrap(), image);
+    assert_eq!(fs::read(&second).unwrap(), image);
+    fixture.server.state.lock().unwrap().truncate_get = Some((whole_path, 1));
+    let push = fixture.ok(&["push"]);
+    assert!(String::from_utf8_lossy(&push.stderr).contains("retrying interrupted whole-file read"));
     fixture.ok(&["verify", "--remote"]);
     fixture.ok(&["du"]);
     fixture.ok(&["unprotect", "assets/first.PNG"]);

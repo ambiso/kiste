@@ -832,7 +832,8 @@ impl Workspace {
                         cache,
                         remote: &|| Ok(store),
                     }
-                    .prepare_whole(hash, size, Some(&download))?;
+                    .prepare_whole(hash, size, Some(&download))
+                    .with_context(|| format!("download locked asset {path:?} ({hash})"))?;
                     download.finish();
                     Ok((pin, file))
                 },

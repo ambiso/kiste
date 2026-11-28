@@ -4,7 +4,7 @@ use crate::{
     model::{CHUNK_LIMIT, Chunk, DESCRIPTOR_LIMIT, Descriptor, FILE_LIMIT, FilePin, Hash},
     project_fs::{ProjectDir, StagedFile},
     storage::{Interrupted, Kind, Lease, Object, Store},
-    transfers::{self, Download, FileDownload, PushProgress, Transfers, Upload},
+    transfers::{self, FileDownload, PushProgress, ReadProgress, Transfers, Upload},
 };
 use anyhow::{Context, Result, bail, ensure};
 use fastcdc::v2020::StreamCDC;
@@ -230,31 +230,51 @@ pub fn verify_remote_whole(
     size: u64,
     tick: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
-    let verify = || {
-        tick()?;
-        let source = store
-            .open_whole(hash)?
-            .with_context(|| format!("missing remote whole file {hash}"))?;
+    read_remote_whole(store, hash, size, tick, None, |source| {
         verify_whole_stream(source, io::sink(), hash, size, tick)
-    };
-    for delay in [1, 2] {
-        match verify() {
-            Err(error) if error.is::<Interrupted>() => {
-                // A stale lease needs a fresh mark phase. Under a valid lease, retry
-                // only this read and verify the replacement stream from the beginning.
-                tick()?;
-                tracing::warn!(
-                    %hash,
-                    %error,
-                    retry_in_seconds = delay,
-                    "retrying interrupted whole-file verification"
-                );
-                std::thread::sleep(std::time::Duration::from_secs(delay));
-            }
-            result => return result,
+    })?
+    .with_context(|| format!("missing remote whole file {hash}"))
+}
+
+fn read_remote_whole<T>(
+    store: &dyn Store,
+    hash: Hash,
+    size: u64,
+    tick: &dyn Fn() -> Result<()>,
+    progress: Option<&dyn ReadProgress>,
+    mut read: impl FnMut(&mut dyn Read) -> Result<T>,
+) -> Result<Option<T>> {
+    let mut delays = [1, 2].into_iter();
+    loop {
+        tick()?;
+        let Some(mut source) = store.open_whole(hash)? else {
+            return Ok(None);
+        };
+        let result = if let Some(progress) = progress {
+            progress.start_body(Some(size));
+            read(&mut transfers::track_read(source, progress))
+        } else {
+            read(&mut *source)
+        };
+        let Err(error) = result else {
+            return result.map(Some);
+        };
+        let Some(delay) = delays.next().filter(|_| error.is::<Interrupted>()) else {
+            return Err(error);
+        };
+        // A stale lease needs a fresh mark phase before any further reads.
+        tick()?;
+        if let Some(progress) = progress {
+            progress.retrying();
         }
+        tracing::warn!(
+            %hash,
+            %error,
+            retry_in_seconds = delay,
+            "retrying interrupted whole-file read"
+        );
+        std::thread::sleep(std::time::Duration::from_secs(delay));
     }
-    verify()
 }
 
 fn encode_chunk(raw: &[u8], compression: Compression) -> Result<Vec<u8>> {
@@ -393,7 +413,7 @@ impl Content<'_, '_> {
         &self,
         hash: Hash,
         size: u64,
-        download: Option<&Download<'_>>,
+        download: Option<&dyn ReadProgress>,
     ) -> Result<File> {
         let tick = || Ok(());
         let verify = |file: &File| verify_whole_stream(file, io::sink(), hash, size, &tick);
@@ -401,22 +421,12 @@ impl Content<'_, '_> {
             verify(&file)?;
             file
         } else {
-            let source = (self.remote)()?
-                .open_whole(hash)?
-                .with_context(|| format!("missing remote whole file {hash}"))?;
-            self.cache.save_whole(hash, |file| {
-                if let Some(progress) = download {
-                    verify_whole_stream(
-                        transfers::track_read(source, progress),
-                        file,
-                        hash,
-                        size,
-                        &tick,
-                    )
-                } else {
+            read_remote_whole((self.remote)()?, hash, size, &tick, download, |source| {
+                self.cache.save_whole(hash, |file| {
                     verify_whole_stream(source, file, hash, size, &tick)
-                }
+                })
             })?
+            .with_context(|| format!("missing remote whole file {hash}"))?
         };
         Ok(file)
     }
@@ -685,17 +695,12 @@ pub fn save_file(
             })?
         };
         if let Some(store) = store {
-            if let Some(source) = store.open_whole(hash)? {
-                let download = progress.read_chunk(size);
-                transfers::ReadProgress::start_body(&download, Some(size));
-                verify_whole_stream(
-                    transfers::track_read(source, &download),
-                    io::sink(),
-                    hash,
-                    size,
-                    &tick,
-                )?;
-            } else {
+            let download = progress.read_chunk(size);
+            let verified =
+                read_remote_whole(store, hash, size, &tick, Some(&download), |source| {
+                    verify_whole_stream(source, io::sink(), hash, size, &tick)
+                })?;
+            if verified.is_none() {
                 publish_whole(store, hash, size, &file, lease, progress, &tick)?;
             }
         }
@@ -784,20 +789,11 @@ pub fn verify_published_file(
     tick()?;
     if let FilePin::Whole { hash, size } = pin {
         let progress = push.start_file(path, size);
-        progress.phase("Waiting");
-        let Some(source) = store.open_whole(hash)? else {
-            return Ok(false);
-        };
         let download = progress.read_chunk(size);
-        transfers::ReadProgress::start_body(&download, Some(size));
-        verify_whole_stream(
-            transfers::track_read(source, &download),
-            io::sink(),
-            hash,
-            size,
-            tick,
-        )?;
-        return Ok(true);
+        let verified = read_remote_whole(store, hash, size, tick, Some(&download), |source| {
+            verify_whole_stream(source, io::sink(), hash, size, tick)
+        })?;
+        return Ok(verified.is_some());
     }
     let hash = pin.hash();
     let key = object(Kind::File, hash);
