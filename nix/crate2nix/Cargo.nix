@@ -4662,7 +4662,7 @@ rec {
       };
       "kiste" = rec {
         crateName = "kiste";
-        version = "0.2.3";
+        version = "0.2.4";
         edition = "2024";
         crateBin = [
           {
