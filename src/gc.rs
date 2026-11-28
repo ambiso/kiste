@@ -483,7 +483,7 @@ pub fn remote(store: &dyn Store, workspace: &Workspace, options: Options<'_>) ->
                 }
                 if !options.quiet {
                     eprintln!(
-                        "GC paused after {err:#}. Retrying with a fresh lock and mark phase."
+                        "GC paused after {deleted} confirmed deletions: {err:#}. Retrying with a fresh lock and mark phase."
                     );
                 }
                 thread::sleep(delay);

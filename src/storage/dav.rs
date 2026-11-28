@@ -1381,7 +1381,13 @@ impl Store for Dav {
                 Ok(())
             }
             StatusCode::PRECONDITION_FAILED | StatusCode::LOCKED if guard.is_some() => {
-                Err(Interrupted("WebDAV rejected an expired lock or changed object; a fresh mark phase is required".into()).into())
+                Err(Interrupted(format!(
+                    "WebDAV rejected an expired lock or changed object; a fresh mark phase is required (HTTP {}, {:?} {})",
+                    res.status().as_u16(),
+                    item.object.kind,
+                    item.object.hash
+                ))
+                .into())
             }
             status => Err(Self::failure("delete unreferenced object", status)),
         }

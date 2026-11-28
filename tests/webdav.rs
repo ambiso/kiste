@@ -996,6 +996,32 @@ fn whole_files_share_raw_webdav_objects_and_survive_gc_and_restore() {
     fs::write(orphan, b"unreferenced whole object").unwrap();
     fixture.ok(&["add", "--to-remote", "assets/orphan.png"]);
     fixture.ok(&["rm", "assets/orphan.png"]);
+    {
+        let mut server = fixture.server.state.lock().unwrap();
+        let (path, _) = server
+            .nodes
+            .iter()
+            .find(|(path, resource)| {
+                path.contains("/objects/kiste-v1/whole/")
+                    && resource.data.as_deref() == Some(image.as_slice())
+            })
+            .unwrap();
+        server.truncate_get = Some((path.clone(), 1));
+    }
+    let preview = fixture.ok(&["gc", "--remote", "--root", "kiste.lock"]);
+    assert!(
+        String::from_utf8_lossy(&preview.stderr)
+            .contains("retrying interrupted whole-file verification")
+    );
+    assert!(
+        fixture
+            .server
+            .state
+            .lock()
+            .unwrap()
+            .successful_deletes
+            .is_empty()
+    );
     fixture.ok(&[
         "gc",
         "--remote",

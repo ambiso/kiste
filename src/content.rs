@@ -200,12 +200,12 @@ pub fn verify_whole_stream(
             Ok(n) => n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) if err.get_ref().is_some_and(|inner| inner.is::<Interrupted>()) => {
-                return Err(err
+                let interrupted = err
                     .into_inner()
                     .expect("interrupted stream cause")
                     .downcast::<Interrupted>()
-                    .expect("checked interruption")
-                    .into());
+                    .expect("checked interruption");
+                return Err((*interrupted).into());
             }
             Err(err) => return Err(err.into()),
         };
@@ -230,11 +230,31 @@ pub fn verify_remote_whole(
     size: u64,
     tick: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
-    tick()?;
-    let source = store
-        .open_whole(hash)?
-        .with_context(|| format!("missing remote whole file {hash}"))?;
-    verify_whole_stream(source, io::sink(), hash, size, tick)
+    let verify = || {
+        tick()?;
+        let source = store
+            .open_whole(hash)?
+            .with_context(|| format!("missing remote whole file {hash}"))?;
+        verify_whole_stream(source, io::sink(), hash, size, tick)
+    };
+    for delay in [1, 2] {
+        match verify() {
+            Err(error) if error.is::<Interrupted>() => {
+                // A stale lease needs a fresh mark phase. Under a valid lease, retry
+                // only this read and verify the replacement stream from the beginning.
+                tick()?;
+                tracing::warn!(
+                    %hash,
+                    %error,
+                    retry_in_seconds = delay,
+                    "retrying interrupted whole-file verification"
+                );
+                std::thread::sleep(std::time::Duration::from_secs(delay));
+            }
+            result => return result,
+        }
+    }
+    verify()
 }
 
 fn encode_chunk(raw: &[u8], compression: Compression) -> Result<Vec<u8>> {
